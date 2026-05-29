@@ -1,0 +1,36 @@
+# Data files
+*.csv
+*.xlsx
+*.xls
+*.parquet
+*.nc
+*.json
+*.geojson
+*.shp
+*.dbf
+*.shx
+*.prj
+*.cpg
+*.sbn
+*.sbx
+
+# Parquet directories
+*.parquet/
+
+# Data directories
+datasets/
+Parcel_Lots_(Historical)/
+
+# IDE
+.vscode/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.ipynb_checkpoints/
+
+# Environment
+*.env
+.env

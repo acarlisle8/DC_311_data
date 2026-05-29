@@ -1,0 +1,20 @@
+name: rats
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.10
+  - geopandas
+  - dask-geopandas
+  - pymc
+  - arviz
+  - jupyter
+  - numpy
+  - pandas
+  - matplotlib
+  - scikit-learn
+  - shapely
+  - fiona
+  - gdal
+  - rtree
+  - pip
