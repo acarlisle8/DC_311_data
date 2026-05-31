@@ -38,13 +38,16 @@ outputs/*
 !configs/*.yaml
 
 # =============================================================================
-# Python
+# Python / uv
 # =============================================================================
 __pycache__/
 *.pyc
 *.pyo
 *.egg-info/
 .ipynb_checkpoints/
+.venv/
+venv/
+.python-version.local
 
 # =============================================================================
 # Environment / IDE
@@ -53,6 +56,4 @@ __pycache__/
 .idea/
 *.env
 .env
-.venv/
-venv/
 .DS_Store

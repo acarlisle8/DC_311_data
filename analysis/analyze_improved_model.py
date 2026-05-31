@@ -1,223 +1,152 @@
 #!/usr/bin/env python3
 """
-Analysis script for the improved Bayesian hierarchical model
+Analysis script for the Wave 2 observation-process Bayesian model.
+
+Reads the MCMC trace and panel produced by
+``src/models/improved_bayesian_hierarchical_model.py``.
 """
+from __future__ import annotations
 
 import sys
 from pathlib import Path
 
-# Allow running directly: add the repo root so `src.*` imports resolve.
+import arviz as az
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import warnings
+
+warnings.filterwarnings("ignore")
+
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-import pandas as pd
-import numpy as np
-import arviz as az
-import matplotlib.pyplot as plt
-import seaborn as sns
-import warnings
-warnings.filterwarnings("ignore")
-
+from src.models.bayesian_hierarchical_model_dependencies import check_convergence
+from src.models.improved_bayesian_hierarchical_model import (
+    compare_hotspot_rankings,
+    extract_activity_index,
+    prepare_panel,
+)
 from src.paths import INTERIM_DIR, OUTPUTS_DIR
 
-print("Loading improved model results...")
+TRACE_PATH = OUTPUTS_DIR / "improved_bayesian_model_trace.nc"
+PANEL_PATH = INTERIM_DIR / "observation_model_data.csv"
+FALLBACK_PANEL = INTERIM_DIR / "rat_activity_panel_tract.csv"
 
-# Load the improved trace and data
-trace = az.from_netcdf(str(OUTPUTS_DIR / "improved_bayesian_model_trace.nc"))
-agged = pd.read_csv(INTERIM_DIR / "improved_model_data.csv")
+KEY_PARAMS = [
+    "activity_sigma",
+    "vacancy_beta",
+    "trash_beta",
+    "reporting_intercept",
+    "poverty_reporting_beta",
+    "education_reporting_beta",
+    "density_reporting_beta",
+]
 
-print(f"Trace loaded successfully!")
-print(f"Number of chains: {trace.posterior.dims['chain']}")
-print(f"Number of draws: {trace.posterior.dims['draw']}")
 
-# ============================================================================
-# CONVERGENCE DIAGNOSTICS
-# ============================================================================
+def load_inputs():
+    if not TRACE_PATH.exists():
+        raise FileNotFoundError(
+            f"Trace not found at {TRACE_PATH}. "
+            "Run: python src/models/improved_bayesian_hierarchical_model.py"
+        )
+    trace = az.from_netcdf(str(TRACE_PATH))
+    panel_path = PANEL_PATH if PANEL_PATH.exists() else FALLBACK_PANEL
+    panel = pd.read_csv(panel_path)
+    panel["quarter"] = pd.to_datetime(panel["quarter"])
+    return trace, panel
 
-print("\n" + "="*60)
-print("CONVERGENCE DIAGNOSTICS")
-print("="*60)
 
-# Check R-hat statistics for key parameters
-key_params = ['intercept', 'vacancy_effect', 'poverty_effect', 'trash_effect', 
-              'zip_sigma', 'quarter_sigma', 'year_sigma', 'interaction_sigma']
+def main():
+    print("Loading Wave 2 model results...")
+    trace, panel = load_inputs()
+    data = prepare_panel(panel)
 
-rhat = az.rhat(trace, var_names=key_params)
-print(f"R-hat statistics for key parameters:")
-for param in key_params:
-    if param in rhat:
-        print(f"  {param}: {float(rhat[param]):.3f}")
+    print(f"Trace: {trace.posterior.dims['chain']} chains, "
+          f"{trace.posterior.dims['draw']} draws")
 
-# Check effective sample size
-ess = az.ess(trace, var_names=key_params)
-print(f"\nEffective sample size for key parameters:")
-for param in key_params:
-    if param in ess:
-        print(f"  {param}: {float(ess[param]):.0f}")
+    print("\n" + "=" * 60)
+    print("CONVERGENCE DIAGNOSTICS")
+    print("=" * 60)
+    diag = check_convergence(trace, var_names=KEY_PARAMS)
 
-# Check for convergence issues
-convergence_issues = []
-if rhat.max() > 1.01:
-    convergence_issues.append(f"R-hat too high: {rhat.max():.3f}")
-if ess.min() < 400:
-    convergence_issues.append(f"Low ESS: {ess.min():.0f}")
+    print("\n" + "=" * 60)
+    print("PARAMETER SUMMARY")
+    print("=" * 60)
+    summary = az.summary(trace, var_names=KEY_PARAMS, hdi_prob=0.95)
+    print(summary)
 
-if convergence_issues:
-    print(f"\n⚠️  CONVERGENCE ISSUES DETECTED:")
-    for issue in convergence_issues:
-        print(f"  - {issue}")
-else:
-    print(f"\n✅ GOOD CONVERGENCE ACHIEVED!")
+    print("\n" + "=" * 60)
+    print("PARAMETER INTERPRETATION")
+    print("=" * 60)
+    print("Latent activity (environment):")
+    for p in ("vacancy_beta", "trash_beta", "activity_sigma"):
+        mean = float(trace.posterior[p].mean())
+        print(f"  {p}: {mean:.3f}")
 
-# ============================================================================
-# MODEL SUMMARY
-# ============================================================================
+    print("\nReporting propensity (bias correction):")
+    for p in ("reporting_intercept", "poverty_reporting_beta",
+              "education_reporting_beta", "density_reporting_beta"):
+        mean = float(trace.posterior[p].mean())
+        print(f"  {p}: {mean:.3f}")
 
-print("\n" + "="*60)
-print("MODEL SUMMARY")
-print("="*60)
+    print("\n" + "=" * 60)
+    print("ACTIVITY INDEX & HOTSPOT RANKINGS")
+    print("=" * 60)
+    activity_index = extract_activity_index(trace, data)
+    rankings = compare_hotspot_rankings(panel, activity_index)
 
-# Get summary of key parameters
-summary = az.summary(trace, var_names=key_params, hdi_prob=0.95)
-print(summary)
+    print("Top 10 tracts by raw complaint count:")
+    print(rankings.sort_values("raw_rank").head(10)[
+        ["raw_rank", "adjusted_rank", "rank_change", "raw_complaints", "activity_index"]
+    ])
 
-# ============================================================================
-# PARAMETER INTERPRETATION
-# ============================================================================
+    print("\nTop 10 tracts rising in rank after bias correction:")
+    print(rankings.head(10)[
+        ["raw_rank", "adjusted_rank", "rank_change", "raw_complaints", "activity_index"]
+    ])
 
-print("\n" + "="*60)
-print("PARAMETER INTERPRETATION")
-print("="*60)
+    print("\n" + "=" * 60)
+    print("MODEL FIT (POSTERIOR MEAN RATE)")
+    print("=" * 60)
+    log_act = trace.posterior["log_activity"].mean(dim=("chain", "draw")).values
+    unit_idx = data["unit_idx"]
+    quarter_idx = data["quarter_idx"]
 
-# Extract parameter means
-intercept_mean = trace.posterior['intercept'].mean().values
-vacancy_mean = trace.posterior['vacancy_effect'].mean().values
-poverty_mean = trace.posterior['poverty_effect'].mean().values
-trash_mean = trace.posterior['trash_effect'].mean().values
+    log_mu = (
+        data["log_exposure"]
+        + float(trace.posterior["reporting_intercept"].mean())
+        + float(trace.posterior["poverty_reporting_beta"].mean()) * data["poverty_scaled"]
+        + float(trace.posterior["education_reporting_beta"].mean()) * data["education_scaled"]
+        + float(trace.posterior["density_reporting_beta"].mean()) * data["density_scaled"]
+        + log_act[unit_idx, quarter_idx]
+        + float(trace.posterior["vacancy_beta"].mean()) * panel["distance_to_vacant_m_scaled"].to_numpy()
+        + float(trace.posterior["trash_beta"].mean()) * panel["distance_to_trash_m_scaled"].to_numpy()
+    )
+    predicted = np.exp(log_mu)
+    actual = panel["complaint_count"].to_numpy()
 
-print(f"Fixed Effects:")
-print(f"  Intercept: {intercept_mean:.3f}")
-print(f"  Vacancy effect: {vacancy_mean:.3f}")
-print(f"  Poverty effect: {poverty_mean:.3f}")
-print(f"  Trash effect: {trash_mean:.3f}")
+    print(f"  Correlation: {np.corrcoef(predicted, actual)[0, 1]:.3f}")
+    print(f"  RMSE:        {np.sqrt(np.mean((predicted - actual) ** 2)):.2f}")
+    print(f"  MAE:         {np.mean(np.abs(predicted - actual)):.2f}")
 
-# Random effect standard deviations
-zip_sigma_mean = trace.posterior['zip_sigma'].mean().values
-quarter_sigma_mean = trace.posterior['quarter_sigma'].mean().values
-year_sigma_mean = trace.posterior['year_sigma'].mean().values
-interaction_sigma_mean = trace.posterior['interaction_sigma'].mean().values
+    print("\n" + "=" * 60)
+    print("SAVING RESULTS")
+    print("=" * 60)
+    summary.to_csv(OUTPUTS_DIR / "improved_bayesian_model_summary.csv")
+    activity_index.to_csv(OUTPUTS_DIR / "rat_activity_index_posterior.csv", index=False)
+    rankings.to_csv(OUTPUTS_DIR / "hotspot_rank_comparison.csv")
+    panel.assign(predicted_complaints=predicted).to_csv(
+        OUTPUTS_DIR / "observation_model_with_predictions.csv", index=False
+    )
+    print(f"Saved summaries and rankings under {OUTPUTS_DIR}")
 
-print(f"\nRandom Effect Standard Deviations:")
-print(f"  ZIP code variation: {zip_sigma_mean:.3f}")
-print(f"  Quarter variation: {quarter_sigma_mean:.3f}")
-print(f"  Year variation: {year_sigma_mean:.3f}")
-print(f"  ZIP×Quarter interaction variation: {interaction_sigma_mean:.3f}")
+    if diag["converged"]:
+        print("\nConvergence: OK")
+    else:
+        print("\nConvergence: issues detected — review R-hat and ESS above")
 
-# ============================================================================
-# HIERARCHICAL EFFECTS ANALYSIS
-# ============================================================================
 
-print("\n" + "="*60)
-print("HIERARCHICAL EFFECTS ANALYSIS")
-print("="*60)
-
-# Get dimensions
-n_zips = agged['zip_index'].nunique()
-n_quarters = agged['quarter_index'].nunique()
-n_years = agged['year_index'].nunique()
-
-# Extract random effects
-zip_effects_post = trace.posterior['zip_effects'].mean(dim=('chain', 'draw')).values
-quarter_effects_post = trace.posterior['quarter_effects'].mean(dim=('chain', 'draw')).values
-year_effects_post = trace.posterior['year_effects'].mean(dim=('chain', 'draw')).values
-
-# Create mapping back to original values
-zip_mapping = dict(enumerate(agged['ZIPCODE'].unique()))
-quarter_mapping = dict(enumerate(agged['quarter'].unique()))
-year_mapping = dict(enumerate(agged['year'].unique()))
-
-# Top ZIP codes by effect size
-zip_effects_df = pd.DataFrame({
-    'ZIPCODE': [zip_mapping[i] for i in range(n_zips)],
-    'effect': zip_effects_post
-}).sort_values('effect', ascending=False)
-
-print("Top 10 ZIP codes by random effect:")
-print(zip_effects_df.head(10))
-
-# Top quarters by effect size
-quarter_effects_df = pd.DataFrame({
-    'quarter': [quarter_mapping[i] for i in range(n_quarters)],
-    'effect': quarter_effects_post
-}).sort_values('effect', ascending=False)
-
-print("\nTop 5 quarters by random effect:")
-print(quarter_effects_df.head())
-
-# ============================================================================
-# MODEL FIT ASSESSMENT
-# ============================================================================
-
-print("\n" + "="*60)
-print("MODEL FIT ASSESSMENT")
-print("="*60)
-
-# Get predicted values
-predicted_mu = trace.posterior['intercept'].mean().values
-predicted_mu += trace.posterior['zip_effects'].mean(dim=('chain', 'draw')).values[agged['zip_index']]
-predicted_mu += trace.posterior['quarter_effects'].mean(dim=('chain', 'draw')).values[agged['quarter_index']]
-predicted_mu += trace.posterior['year_effects'].mean(dim=('chain', 'draw')).values[agged['year_index']]
-predicted_mu += trace.posterior['zip_quarter_effects'].mean(dim=('chain', 'draw')).values[agged['zip_index'], agged['quarter_index']]
-predicted_mu += vacancy_mean * agged['distance_to_vacant_m_scaled']
-predicted_mu += poverty_mean * agged['poverty_rate_scaled']
-predicted_mu += trash_mean * agged['distance_to_trash_m_scaled']
-
-predicted_complaints = np.exp(predicted_mu)
-actual_complaints = agged['complaint_count']
-
-# Calculate fit metrics
-correlation = np.corrcoef(predicted_complaints, actual_complaints)[0, 1]
-mse = np.mean((predicted_complaints - actual_complaints) ** 2)
-rmse = np.sqrt(mse)
-mae = np.mean(np.abs(predicted_complaints - actual_complaints))
-
-print(f"Model Fit Metrics:")
-print(f"  Correlation: {correlation:.3f}")
-print(f"  RMSE: {rmse:.2f}")
-print(f"  MAE: {mae:.2f}")
-
-# ============================================================================
-# SAVE RESULTS
-# ============================================================================
-
-print("\n" + "="*60)
-print("SAVING RESULTS")
-print("="*60)
-
-# Save parameter summary
-summary.to_csv(OUTPUTS_DIR / "improved_bayesian_model_summary.csv", index=True)
-print(f"Saved: {OUTPUTS_DIR / 'improved_bayesian_model_summary.csv'}")
-
-# Save ZIP effects
-zip_effects_df.to_csv(OUTPUTS_DIR / "improved_zip_effects.csv", index=False)
-print(f"Saved: {OUTPUTS_DIR / 'improved_zip_effects.csv'}")
-
-# Save quarter effects
-quarter_effects_df.to_csv(OUTPUTS_DIR / "improved_quarter_effects.csv", index=False)
-print(f"Saved: {OUTPUTS_DIR / 'improved_quarter_effects.csv'}")
-
-# Save enhanced dataset with predictions
-agged['predicted_complaints'] = predicted_complaints
-agged.to_csv(OUTPUTS_DIR / "improved_model_with_predictions.csv", index=False)
-print(f"Saved: {OUTPUTS_DIR / 'improved_model_with_predictions.csv'}")
-
-print("\n" + "="*60)
-print("ANALYSIS COMPLETED!")
-print("="*60)
-print("Key findings:")
-print("1. Check convergence diagnostics above")
-print("2. Review parameter estimates and interpretations")
-print("3. Examine hierarchical effects by ZIP code and quarter")
-print("4. Assess model fit with correlation and error metrics")
-print("5. Compare with your original model results") 
+if __name__ == "__main__":
+    main()

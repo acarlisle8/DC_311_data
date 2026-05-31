@@ -29,11 +29,12 @@ Usage::
 
     python src/process/build_panel.py                 # tract panel (default)
     python src/process/build_panel.py --unit zip
-    CENSUS_API_KEY=... python src/process/build_panel.py   # adds ACS poverty/education
+    # CENSUS_API_KEY in repo-root .env is loaded automatically; or export / --census-key
 """
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -48,7 +49,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from src.paths import INTERIM_DIR
+from src.paths import INTERIM_DIR, load_env_file
 from src.ingest.dc_open_data import (
     load_rodent_complaints,
     load_vacant_buildings,
@@ -174,9 +175,16 @@ def _standardize(panel: pd.DataFrame, features) -> pd.DataFrame:
     """Z-score continuous predictors (median-filled), one ``*_scaled`` column each."""
     scaler = StandardScaler()
     for feat in features:
-        if feat in panel.columns and panel[feat].notna().any():
+        scaled = f"{feat}_scaled"
+        if feat not in panel.columns:
+            panel[scaled] = 0.0
+            continue
+        if panel[feat].notna().any():
             filled = panel[[feat]].fillna(panel[feat].median())
-            panel[f"{feat}_scaled"] = scaler.fit_transform(filled)
+            panel[scaled] = scaler.fit_transform(filled)
+        else:
+            # ACS absent — neutral placeholder so the model can still run.
+            panel[scaled] = 0.0
     return panel
 
 
@@ -193,8 +201,10 @@ def build_panel(unit="tract", years=None, census_api_key=None, refresh=False) ->
     years : iterable[int], optional
         Calendar years of complaints to include (default 2015-2024).
     census_api_key : str, optional
-        Census API key for ACS poverty/education; falls back to env CENSUS_API_KEY.
+        Census API key for ACS poverty/education; falls back to ``CENSUS_API_KEY``
+        from the environment (including repo-root ``.env`` loaded at runtime).
     """
+    load_env_file()
     years = list(years) if years is not None else _DEFAULT_YEARS
     if unit not in {"tract", "zip"}:
         raise ValueError(f"unit must be 'tract' or 'zip', got {unit!r}")
@@ -259,9 +269,12 @@ def _build_tract_panel(complaints, years, census_api_key, refresh) -> pd.DataFra
     panel["zero_population"] = panel["tract_population"] <= 0
 
     # Year-varying ACS poverty/education (requires a Census key; optional).
+    key = census_api_key or os.environ.get("CENSUS_API_KEY")
+    if key:
+        print("  [info] Census API key found — fetching ACS poverty/education")
     try:
         acs = load_census_acs(years=sorted(panel["year"].unique()) if "year" in panel
-                              else years, api_key=census_api_key, refresh=refresh)
+                              else years, api_key=key, refresh=refresh)
     except Exception as exc:
         print(f"  [warn] {exc}")
         print("  [warn] proceeding without ACS poverty/education "

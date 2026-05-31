@@ -34,7 +34,10 @@ DC_311_data/
 ├── notebooks/        # exploratory Jupyter notebooks
 ├── analysis/         # post-fit analysis (convergence, posteriors, plots)
 ├── tests/            # test scripts
-├── configs/          # environment & config files (rats_env.yml)
+├── configs/          # legacy conda env (rats_env.yml); prefer uv + pyproject.toml
+├── pyproject.toml    # Python dependencies (uv / pip)
+├── uv.lock           # locked dependency versions for reproducible installs
+├── .python-version   # Python 3.10 (used by uv)
 ├── outputs/          # plots, summaries, CSVs written by analysis (gitignored)
 └── docs/             # design notes & research background
 ```
@@ -91,10 +94,47 @@ The end-to-end flow runs in four stages:
 
 ## Environment Setup
 
-The project targets Python 3.10 with the PyMC + GeoPandas stack.
+The project targets **Python 3.10** with the PyMC + GeoPandas stack. Use **[uv](https://docs.astral.sh/uv/)** (recommended) or conda.
+
+### uv (recommended)
 
 ```bash
-# Create the conda environment
+# Install uv: https://docs.astral.sh/uv/getting-started/installation/
+cd DC_311_data
+
+uv sync                    # create .venv and install locked deps (+ dev tools)
+uv run pytest              # run tests in the project environment
+uv run python src/process/build_panel.py
+```
+
+`uv sync` reads `pyproject.toml` and `uv.lock` for reproducible installs. The repo-root `.env` file (gitignored) is loaded automatically by `build_panel.py` for `CENSUS_API_KEY`.
+
+**Run scripts with the project env** (pick one):
+
+```bash
+# Option A — no activation needed (recommended)
+uv run python src/process/build_panel.py
+
+# Option B — activate the venv for this shell session
+source .venv/bin/activate    # note: source, not ./.venv/bin/activate
+python src/process/build_panel.py
+deactivate                 # when done
+```
+
+Plain `python ...` uses whatever is on your PATH (e.g. conda `base`), which does **not** have this project's packages unless you activated `.venv` first.
+
+Add a dependency and refresh the lockfile:
+
+```bash
+uv add some-package
+# or for dev-only: uv add --group dev some-package
+```
+
+### conda (legacy)
+
+`configs/rats_env.yml` mirrors the same stack for conda users:
+
+```bash
 conda env create -f configs/rats_env.yml
 conda activate rats
 ```
@@ -106,22 +146,21 @@ Scripts resolve their data/output locations relative to the repo root
 
 ```bash
 # 0. (optional) Check that every DC Open Data endpoint is reachable
-python src/ingest/dc_open_data.py
+uv run python src/ingest/dc_open_data.py
 
 # 1. Ingest (optional — building permits; other sources are fetched on demand)
-python src/ingest/fetch_dc_building_permits.py
+uv run python src/ingest/fetch_dc_building_permits.py
 
 # 2. Process — build the model-ready unit x quarter panel (true zeros)
-python src/process/build_panel.py                 # tract panel (recommended)
-# python src/process/build_panel.py --unit zip     # legacy ZIP resolution
-# export CENSUS_API_KEY=...   # optional: adds ACS poverty/education (free key)
+uv run python src/process/build_panel.py                 # tract panel (recommended)
+# uv run python src/process/build_panel.py --unit zip     # legacy ZIP resolution
 
-# 3. Fit the model  (legacy model; consumes the old interim file — Wave 2 rewires
-#    it to the panel above. See docs/research_integration_roadmap.md)
-python src/models/improved_bayesian_hierarchical_model.py
+# 3. Fit the Wave 2 observation-process model (latent activity + exposure offset)
+uv run python src/models/improved_bayesian_hierarchical_model.py
+# uv run python src/models/improved_bayesian_hierarchical_model.py --fast   # smoke test
 
-# 4. Analyze the fit
-python analysis/analyze_improved_model.py
+# 4. Analyze the fit (convergence, activity index, hotspot rank shifts)
+uv run python analysis/analyze_improved_model.py
 ```
 
 Source data is pulled from the DC Open Data API and cached under `data/`
@@ -132,15 +171,17 @@ downloads (and caches) what it needs; later runs reuse the cache.
 **Census socioeconomics.** Per-tract **population and density** come keylessly from
 the cached 2020 decennial layer (`load_tract_population`). Year-varying **poverty
 and education** come from ACS (`load_census_acs`) and require a free
-[Census API key](https://api.census.gov/data/key_signup.html) via `CENSUS_API_KEY`;
-without one, the panel still builds and those two columns are left empty.
+[Census API key](https://api.census.gov/data/key_signup.html) via `CENSUS_API_KEY`
+in repo-root `.env` (loaded automatically by `build_panel.py`), an environment
+export, or `--census-key`; without a key, the panel still builds and those two
+columns are left empty.
 
 > **Active work — research integration.** The model is being upgraded to match the
 > urban-rodent literature (treat 311 as a biased *observation* of latent abundance,
 > real spatial CAR, recommended covariates, a demographic module). The plan, a
 > research→code gap analysis, and a critical audit of the current model's
-> assumptions live in **`docs/research_integration_roadmap.md`**. Wave 1 (this
-> panel) is done; Waves 2–5 follow.
+> assumptions live in **`docs/research_integration_roadmap.md`**. Wave 1 (panel) and
+> Wave 2 (observation-process model) are done; Waves 3–5 follow.
 
 > One source layer, **Public Housing Areas**, has been retired from DC's live
 > API and currently returns 404. The pipeline degrades gracefully: the

@@ -272,3 +272,29 @@ then `conda activate rats` — which has the full PyMC + GeoPandas stack (Waves 
 `libpysal`, now listed there). *(The original VM session couldn't use conda: its working tree was an
 sshfs mount where venvs can't exec, so a data/geo-only venv was built at `/home/ubuntu/rats-venv`;
 that path is VM-specific and not needed locally.)*
+
+---
+
+## Wave 2 — implementation status (done)
+
+Implemented on top of the Wave 1 tract panel:
+
+- **`src/models/improved_bayesian_hierarchical_model.py`** — observation-process model:
+  - Latent `log_activity` as an independent Gaussian random walk **per tract over time** (B9 fix).
+  - Observed complaints: `Poisson(exposure × reporting × exp(activity))` with `log_exposure`
+    population offset and socioeconomic reporting propensity (poverty, education, density).
+  - Built-environment effects (vacant/trash distance) enter the latent activity layer.
+  - Poisson likelihood (ZIP deferred to Wave 3).
+  - Outputs: `outputs/improved_bayesian_model_trace.nc`,
+    `outputs/rat_activity_index_posterior.csv`, `outputs/hotspot_rank_comparison.csv`.
+- **`src/models/bayesian_hierarchical_model_dependencies.py`** — repaired `check_convergence`
+  (removed deprecated `gelman_rubin`) and `posterior_predictive_check` (correct observed var,
+  zero-fraction comparison).
+- **`analysis/analyze_improved_model.py`** — updated for Wave 2 parameters, activity index,
+  and before/after hotspot rank comparison.
+- **`tests/test_observation_model.py`** — panel prep and model compile tests.
+
+**Known limitations to revisit (Wave 3+):**
+- No real spatial CAR adjacency yet (fake weights removed; CAR in Wave 3).
+- Poisson only — zero-inflated Poisson and likelihood selection via PPC in Wave 3.
+- Full MCMC on 8,240 tract×quarter rows is slow; use `--fast` for smoke tests.

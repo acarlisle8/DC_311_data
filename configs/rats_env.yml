@@ -1,3 +1,6 @@
+# Legacy conda environment — prefer `uv sync` (see README and pyproject.toml).
+#
+# Kept for users who already rely on conda-forge GDAL/GeoPandas binaries.
 name: rats
 channels:
   - conda-forge

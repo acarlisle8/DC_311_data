@@ -204,46 +204,61 @@ def create_spatial_weights(df, method='knn', k=5):
 # MODEL DIAGNOSTIC FUNCTIONS
 # =============================================================================
 
-def check_convergence(trace):
+def check_convergence(trace, rhat_threshold=1.01, ess_threshold=400, var_names=None):
+    """Check MCMC convergence via R-hat and effective sample size.
+
+    Returns a dict with diagnostics and a boolean ``converged`` flag.
     """
-    Check MCMC convergence using multiple diagnostics
-    """
-    # R-hat statistics
-    rhat = az.rhat(trace)
-    print("R-hat statistics:")
-    print(rhat)
-    
-    # Effective sample size
-    ess = az.ess(trace)
-    print("\nEffective sample size:")
-    print(ess)
-    
-    # Gelman-Rubin diagnostic
-    gr = az.gelman_rubin(trace)
-    print("\nGelman-Rubin diagnostic:")
-    print(gr)
-    
+    rhat = az.rhat(trace, var_names=var_names)
+    ess = az.ess(trace, var_names=var_names)
+
+    max_rhat = float(rhat.max())
+    min_ess = float(ess.min())
+    converged = max_rhat <= rhat_threshold and min_ess >= ess_threshold
+
+    print("R-hat (max):", f"{max_rhat:.4f}", f"(threshold {rhat_threshold})")
+    print("ESS (min):  ", f"{min_ess:.0f}", f"(threshold {ess_threshold})")
+    print("Converged:  ", converged)
+
     return {
-        'rhat': rhat,
-        'ess': ess,
-        'gelman_rubin': gr
+        "rhat": rhat,
+        "ess": ess,
+        "max_rhat": max_rhat,
+        "min_ess": min_ess,
+        "converged": converged,
     }
 
-def posterior_predictive_check(model, trace, observed_data):
-    """
-    Perform posterior predictive checks
+
+def posterior_predictive_check(model, trace, observed_data, observed_var="complaints_observed"):
+    """Posterior predictive check for count data.
+
+    Compares observed vs replicated mean counts and zero fractions.
     """
     with model:
-        ppc = pm.sample_posterior_predictive(trace, samples=1000)
-    
-    # Compare observed vs predicted distributions
-    observed_mean = observed_data.mean()
-    predicted_mean = ppc.posterior_predictive['y'].mean().values
-    
-    print(f"Observed mean: {observed_mean:.2f}")
-    print(f"Predicted mean: {predicted_mean:.2f}")
-    
-    return ppc
+        ppc = pm.sample_posterior_predictive(
+            trace, var_names=[observed_var], random_seed=42
+        )
+
+    replicated = ppc.posterior_predictive[observed_var].values
+    observed = np.asarray(observed_data)
+
+    observed_mean = float(observed.mean())
+    predicted_mean = float(replicated.mean())
+    zero_frac_obs = float((observed == 0).mean())
+    zero_frac_pred = float((replicated == 0).mean())
+
+    print(f"Observed mean:       {observed_mean:.2f}")
+    print(f"Predicted mean:      {predicted_mean:.2f}")
+    print(f"Observed zero frac:  {zero_frac_obs:.3f}")
+    print(f"Predicted zero frac: {zero_frac_pred:.3f}")
+
+    return {
+        "ppc": ppc,
+        "observed_mean": observed_mean,
+        "predicted_mean": predicted_mean,
+        "zero_frac_observed": zero_frac_obs,
+        "zero_frac_predicted": zero_frac_pred,
+    }
 
 # =============================================================================
 # VISUALIZATION FUNCTIONS

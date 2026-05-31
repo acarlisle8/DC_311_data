@@ -1,236 +1,366 @@
 #!/usr/bin/env python3
 """
-Improved Bayesian Hierarchical Model for DC 311 Complaints
-Addresses convergence issues and implements proper hierarchical structure
-"""
+Wave 2 observation-process model for DC rodent 311 complaints.
 
+Treats complaints as a biased observation of latent relative activity:
+    complaints ~ Poisson(exposure * reporting_propensity * exp(log_activity))
+
+where ``log_activity`` follows an independent Gaussian random walk over time
+*within each spatial unit* (tract), and reporting propensity depends on
+socioeconomic covariates (poverty, education, population density).
+
+Requires the Wave 1 tract panel from ``src/process/build_panel.py``.
+See ``docs/research_integration_roadmap.md`` Wave 2.
+"""
+from __future__ import annotations
+
+import argparse
 import sys
 from pathlib import Path
 
-# Allow running directly: add the repo root so `src.*` imports resolve.
+import arviz as az
+import numpy as np
+import pandas as pd
+import pymc as pm
+
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-import pandas as pd
-import numpy as np
-import geopandas as gpd
-from scipy.spatial import cKDTree
-import pytensor as pt
-pt.config.cxx = "g++"
-import pymc as pm
-import arviz as az
-import warnings
-warnings.filterwarnings("ignore")
-
 from src.paths import INTERIM_DIR, OUTPUTS_DIR
 
-# Load your existing aggregated data
-print("Loading existing aggregated data...")
-agged = pd.read_csv(INTERIM_DIR / "estimated_rat_population.csv")
-agged = agged.drop(columns= ['estimated_rats','random_extermination','rats_after_random','reactive_extermination','rats_after_reactive','needs_extermination'])
+DEFAULT_PANEL = INTERIM_DIR / "rat_activity_panel_tract.csv"
+OBSERVED_VAR = "complaints_observed"
 
-# Create proper hierarchical indices
-print("Creating hierarchical indices...")
-agged['quarter'] = pd.to_datetime(agged['quarter'])
-agged['year'] = agged['quarter'].dt.year
-agged['quarter_num'] = agged['quarter'].dt.quarter
+# Columns the model expects (``*_scaled`` produced by build_panel or prepare_panel).
+REQUIRED_COLS = [
+    "GEOID",
+    "quarter",
+    "complaint_count",
+    "log_exposure",
+    "unit_index",
+    "quarter_index",
+    "distance_to_vacant_m_scaled",
+    "distance_to_trash_m_scaled",
+    "population_density_scaled",
+    "poverty_rate_scaled",
+    "pct_bachelors_plus_scaled",
+]
 
-# Create categorical indices for hierarchical modeling
-agged['zip_index'] = agged['ZIPCODE'].astype('category').cat.codes
-agged['quarter_index'] = agged['quarter'].astype('category').cat.codes
-agged['ward_index'] = agged['WARD'].astype('category').cat.codes
-agged['year_index'] = agged['year'].astype('category').cat.codes
 
-# Get dimensions for model
-n_zips = agged['zip_index'].nunique()
-n_quarters = agged['quarter_index'].nunique()
-n_wards = agged['ward_index'].nunique()
-n_years = agged['year_index'].nunique()
+def _ensure_scaled_columns(panel: pd.DataFrame) -> pd.DataFrame:
+    """Add missing ``*_scaled`` socio columns when ACS was absent from the panel build."""
+    panel = panel.copy()
+    for feat in ("poverty_rate", "pct_bachelors_plus"):
+        scaled = f"{feat}_scaled"
+        if scaled in panel.columns:
+            continue
+        if feat in panel.columns and panel[feat].notna().any():
+            mu = panel[feat].median()
+            sd = panel[feat].std() or 1.0
+            panel[scaled] = (panel[feat].fillna(mu) - mu) / sd
+        else:
+            panel[scaled] = 0.0
+    return panel
 
-print(f"Model dimensions:")
-print(f"  ZIP codes: {n_zips}")
-print(f"  Quarters: {n_quarters}")
-print(f"  Wards: {n_wards}")
-print(f"  Years: {n_years}")
-print(f"  Total observations: {len(agged)}")
 
-# Standardize continuous predictors for better convergence
-print("Standardizing continuous predictors...")
-from sklearn.preprocessing import StandardScaler
+def load_panel(path: Path | str = DEFAULT_PANEL) -> pd.DataFrame:
+    """Load the Wave 1 tract activity panel."""
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Panel not found at {path}. Run: python src/process/build_panel.py"
+        )
+    panel = pd.read_csv(path)
+    panel["quarter"] = pd.to_datetime(panel["quarter"])
+    panel = _ensure_scaled_columns(panel)
+    missing = [c for c in REQUIRED_COLS if c not in panel.columns]
+    if missing:
+        raise ValueError(f"Panel missing required columns: {missing}")
+    if panel["log_exposure"].isna().any():
+        raise ValueError(
+            "Panel has missing log_exposure — build with unit='tract', not zip."
+        )
+    return panel
 
-# Features to standardize
-features_to_standardize = ['distance_to_vacant_m', 'distance_to_trash_m', 'poverty_rate']
-scaler = StandardScaler()
 
-for feature in features_to_standardize:
-    if feature in agged.columns:
-        agged[f'{feature}_scaled'] = scaler.fit_transform(
-            agged[[feature]].fillna(agged[feature].median())
+def prepare_panel(panel: pd.DataFrame) -> dict:
+    """Extract model arrays and dimensions from the panel."""
+    panel = _ensure_scaled_columns(panel)
+    panel = panel.sort_values(["unit_index", "quarter_index"]).reset_index(drop=True)
+
+    n_units = int(panel["unit_index"].nunique())
+    n_quarters = int(panel["quarter_index"].nunique())
+    n_obs = len(panel)
+
+    unit_idx = panel["unit_index"].to_numpy(dtype=np.int32)
+    quarter_idx = panel["quarter_index"].to_numpy(dtype=np.int32)
+
+    # Per-unit environmental covariates (constant over time within tract).
+    unit_table = (
+        panel.groupby("unit_index", as_index=False)
+        .first()[["unit_index", "GEOID", "distance_to_vacant_m_scaled", "distance_to_trash_m_scaled"]]
+        .sort_values("unit_index")
+    )
+    vacant_by_unit = unit_table["distance_to_vacant_m_scaled"].to_numpy()
+    trash_by_unit = unit_table["distance_to_trash_m_scaled"].to_numpy()
+    geoid_by_unit = unit_table["GEOID"].astype(str).to_numpy()
+
+    return {
+        "panel": panel,
+        "n_units": n_units,
+        "n_quarters": n_quarters,
+        "n_obs": n_obs,
+        "unit_idx": unit_idx,
+        "quarter_idx": quarter_idx,
+        "log_exposure": panel["log_exposure"].to_numpy(),
+        "complaint_count": panel["complaint_count"].to_numpy(),
+        "vacant_by_unit": vacant_by_unit,
+        "trash_by_unit": trash_by_unit,
+        "geoid_by_unit": geoid_by_unit,
+        "poverty_scaled": panel["poverty_rate_scaled"].to_numpy(),
+        "education_scaled": panel["pct_bachelors_plus_scaled"].to_numpy(),
+        "density_scaled": panel["population_density_scaled"].to_numpy(),
+    }
+
+
+def build_observation_model(data: dict):
+    """Build the Wave 2 PyMC model; returns the ``pm.Model`` context object."""
+    n_units = data["n_units"]
+    n_quarters = data["n_quarters"]
+    unit_idx = data["unit_idx"]
+    quarter_idx = data["quarter_idx"]
+
+    with pm.Model() as model:
+        # ------------------------------------------------------------------
+        # Latent log-activity: independent random walk over time per unit (B9).
+        # ------------------------------------------------------------------
+        activity_sigma = pm.HalfNormal("activity_sigma", sigma=0.5)
+        log_activity = pm.GaussianRandomWalk(
+            "log_activity",
+            sigma=activity_sigma,
+            init_dist=pm.Normal.dist(0, 1),
+            shape=(n_units, n_quarters),
         )
 
-# Create simplified spatial weights matrix
-print("Creating simplified spatial weights matrix...")
-def create_simple_spatial_weights(n_zips):
-    """Create a simple spatial weights matrix based on ZIP code adjacency"""
-    W = np.eye(n_zips) * 0.1
-    for i in range(n_zips):
-        if i > 0:
-            W[i, i-1] = 0.1
-        if i < n_zips - 1:
-            W[i, i+1] = 0.1
-    row_sums = W.sum(axis=1)
-    W = W / row_sums[:, np.newaxis]
-    return W
+        # Built-environment effects on latent activity (unit-level, constant).
+        vacancy_beta = pm.Normal("vacancy_beta", mu=0, sigma=1)
+        trash_beta = pm.Normal("trash_beta", mu=0, sigma=1)
+        env_effect = vacancy_beta * data["vacant_by_unit"][unit_idx] + trash_beta * data[
+            "trash_by_unit"
+        ][unit_idx]
 
-spatial_weights = create_simple_spatial_weights(n_zips)
+        latent_log_rate = log_activity[unit_idx, quarter_idx] + env_effect
 
-# Print shape checks
-print(f"spatial_weights shape: {spatial_weights.shape}")
-print(f"n_zips: {n_zips}")
+        # ------------------------------------------------------------------
+        # Reporting / detection propensity (socioeconomic bias correction).
+        # ------------------------------------------------------------------
+        reporting_intercept = pm.Normal("reporting_intercept", mu=0, sigma=1)
+        poverty_beta = pm.Normal("poverty_reporting_beta", mu=0, sigma=1)
+        education_beta = pm.Normal("education_reporting_beta", mu=0, sigma=1)
+        density_beta = pm.Normal("density_reporting_beta", mu=0, sigma=1)
 
-if spatial_weights.shape != (n_zips, n_zips):
-    raise ValueError(f"Spatial weights matrix shape {spatial_weights.shape} does not match n_zips {n_zips}")
+        log_reporting = (
+            reporting_intercept
+            + poverty_beta * data["poverty_scaled"]
+            + education_beta * data["education_scaled"]
+            + density_beta * data["density_scaled"]
+        )
 
-print("Building improved hierarchical model...")
+        # ------------------------------------------------------------------
+        # Observation: Poisson with population exposure offset (B1).
+        # log(mu) = log_exposure + log_reporting + latent_log_rate
+        # ------------------------------------------------------------------
+        log_mu = data["log_exposure"] + log_reporting + latent_log_rate
+        mu = pm.math.exp(log_mu)
 
-# Improved Bayesian Hierarchical Model
-with pm.Model() as improved_model:
-    
-    # ============================================================================
-    # PRIOR SPECIFICATIONS (more informative based on your data)
-    # ============================================================================
-    
-    # Global intercept
-    intercept = pm.Normal("intercept", mu=0, sigma=2)
-    
-    # Fixed effects with more reasonable priors
-    vacancy_effect = pm.Normal("vacancy_effect", mu=0, sigma=1)
-    poverty_effect = pm.Normal("poverty_effect", mu=0, sigma=1)
-    trash_effect = pm.Normal("trash_effect", mu=0, sigma=1)
-    
-    # ============================================================================
-    # HIERARCHICAL RANDOM EFFECTS
-    # ============================================================================
-    
-    # Level 1: ZIP code random intercepts (spatial)
-    zip_sigma = pm.HalfNormal("zip_sigma", sigma=1)
-    zip_effects = pm.Normal("zip_effects", mu=0, sigma=zip_sigma, shape=n_zips)
-    
-    # Level 2: Quarter random intercepts (temporal)
-    quarter_sigma = pm.HalfNormal("quarter_sigma", sigma=1)
-    quarter_effects = pm.Normal("quarter_effects", mu=0, sigma=quarter_sigma, shape=n_quarters)
-    
-    # Level 3: Year random intercepts (longer temporal)
-    year_sigma = pm.HalfNormal("year_sigma", sigma=1)
-    year_effects = pm.Normal("year_effects", mu=0, sigma=year_sigma, shape=n_years)
-    
-    # Level 4: ZIP × Quarter interaction effects
-    interaction_sigma = pm.HalfNormal("interaction_sigma", sigma=0.5)
-    zip_quarter_effects = pm.Normal("zip_quarter_effects", mu=0, sigma=interaction_sigma, 
-                                   shape=(n_zips, n_quarters))
-    
-    # ============================================================================
-    # SPATIAL AUTOCORRELATION (temporarily disabled)
-    # ============================================================================
-    
-    # Comment out spatial effects for now to focus on hierarchical structure
-    # alpha = pm.Uniform("alpha", lower=0, upper=1)
-    # tau = pm.HalfNormal("tau", sigma=1)
-    # spatial_effects = pm.CAR("spatial_effects", mu=0, alpha=alpha, tau=tau, W=spatial_weights, shape=n_zips)
-    
-    # ============================================================================
-    # LINEAR PREDICTOR
-    # ============================================================================
-    
-    # Extract indices for vectorized operations
-    zip_idx = agged['zip_index'].values
-    quarter_idx = agged['quarter_index'].values
-    year_idx = agged['year_index'].values
-    
-    # Linear predictor with hierarchical components (no spatial for now)
-    mu = (
-        intercept
-        + zip_effects[zip_idx]
-        + quarter_effects[quarter_idx]
-        + year_effects[year_idx]
-        # + spatial_effects[zip_idx]  # Commented out
-        + zip_quarter_effects[zip_idx, quarter_idx]
-        + vacancy_effect * agged['distance_to_vacant_m_scaled'].values
-        + poverty_effect * agged['poverty_rate_scaled'].values
-        + trash_effect * agged['distance_to_trash_m_scaled'].values
-    )
-    
-    # ============================================================================
-    # RESPONSE DISTRIBUTION
-    # ============================================================================
-    
-    # Check for overdispersion
-    complaint_mean = agged['complaint_count'].mean()
-    complaint_var = agged['complaint_count'].var()
-    overdispersion = complaint_var / complaint_mean
-    
-    print(f"Overdispersion ratio: {overdispersion:.2f}")
-    
-    if overdispersion > 1.5:
-        # Use Negative Binomial for overdispersed data
-        alpha = pm.HalfNormal("alpha", sigma=1)
-        complaints = pm.NegativeBinomial("complaints", mu=pm.math.exp(mu), alpha=alpha, 
-                                        observed=agged['complaint_count'].values)
-        print("Using Negative Binomial distribution")
-    else:
-        # Use Poisson for well-behaved data
-        complaints = pm.Poisson("complaints", mu=pm.math.exp(mu), 
-                               observed=agged['complaint_count'].values)
-        print("Using Poisson distribution")
-    
-    # ============================================================================
-    # SAMPLING STRATEGY
-    # ============================================================================
-    
-    print("Starting MCMC sampling...")
-    
-    # Use more conservative sampling parameters
-    trace = pm.sample(
-        draws=2000,           # More draws for better convergence
-        tune=2000,            # More tuning for better adaptation
-        chains=4,             # Multiple chains
-        cores=1,              # Single core to avoid multiprocessing issues
-        target_accept=0.95,   # Higher acceptance rate for stability
-        return_inferencedata=True,
-        random_seed=42
+        pm.Poisson(
+            OBSERVED_VAR,
+            mu=mu,
+            observed=data["complaint_count"],
+        )
+
+    return model
+
+
+def fit_model(
+    model,
+    draws: int = 2000,
+    tune: int = 2000,
+    chains: int = 4,
+    cores: int = 1,
+    target_accept: float = 0.95,
+    random_seed: int = 42,
+):
+    """Run MCMC and return an ArviZ InferenceData trace."""
+    with model:
+        trace = pm.sample(
+            draws=draws,
+            tune=tune,
+            chains=chains,
+            cores=cores,
+            target_accept=target_accept,
+            return_inferencedata=True,
+            random_seed=random_seed,
+        )
+    return trace
+
+
+def extract_activity_index(trace, data: dict) -> pd.DataFrame:
+    """Posterior mean relative activity index (exp log_activity) by unit x quarter."""
+    log_act = trace.posterior["log_activity"].mean(dim=("chain", "draw")).values
+    rows = []
+    for u in range(data["n_units"]):
+        geoid = data["geoid_by_unit"][u]
+        for t in range(data["n_quarters"]):
+            rows.append(
+                {
+                    "GEOID": geoid,
+                    "unit_index": u,
+                    "quarter_index": t,
+                    "log_activity": float(log_act[u, t]),
+                    "activity_index": float(np.exp(log_act[u, t])),
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def raw_complaint_rankings(panel: pd.DataFrame) -> pd.Series:
+    """Total complaints by tract (uncorrected hotspot ranking)."""
+    return panel.groupby("GEOID")["complaint_count"].sum().sort_values(ascending=False)
+
+
+def adjusted_activity_rankings(activity_index: pd.DataFrame) -> pd.Series:
+    """Mean posterior activity index by tract (bias-corrected ranking)."""
+    return (
+        activity_index.groupby("GEOID")["activity_index"]
+        .mean()
+        .sort_values(ascending=False)
     )
 
-print("Sampling completed!")
 
-# ============================================================================
-# SAVE RESULTS
-# ============================================================================
+def compare_hotspot_rankings(panel: pd.DataFrame, activity_index: pd.DataFrame) -> pd.DataFrame:
+    """Rank shift before vs after exposure/propensity correction (Wave 2 validation)."""
+    raw = raw_complaint_rankings(panel)
+    adjusted = adjusted_activity_rankings(activity_index)
 
-print("\n" + "="*60)
-print("SAVING RESULTS")
-print("="*60)
+    comparison = pd.DataFrame(
+        {
+            "GEOID": raw.index.astype(str),
+            "raw_complaints": raw.values,
+            "raw_rank": np.arange(1, len(raw) + 1),
+        }
+    ).set_index("GEOID")
 
-# Save the trace
-trace_path = OUTPUTS_DIR / "improved_bayesian_model_trace.nc"
-az.to_netcdf(trace, str(trace_path))
-print(f"Saved: {trace_path}")
+    adj_df = pd.DataFrame(
+        {
+            "activity_index": adjusted.values,
+            "adjusted_rank": np.arange(1, len(adjusted) + 1),
+        },
+        index=adjusted.index.astype(str),
+    )
+    comparison = comparison.join(adj_df, how="outer")
+    comparison["rank_change"] = comparison["raw_rank"] - comparison["adjusted_rank"]
+    return comparison.sort_values("rank_change", ascending=False)
 
-# Save the enhanced dataset (consumed by src/process/join_datasets*.py)
-model_data_path = INTERIM_DIR / "improved_model_data.csv"
-agged.to_csv(model_data_path, index=False)
-print(f"Saved: {model_data_path}")
 
-print("\n" + "="*60)
-print("MODEL BUILDING COMPLETED!")
-print("="*60)
-print("Next steps:")
-print("  1. Run: python analyze_improved_model.py")
-print("  2. Check convergence diagnostics")
-print("  3. Analyze parameter estimates")
-print("  4. Create visualizations")
+def run_pipeline(
+    panel_path: Path | str = DEFAULT_PANEL,
+    draws: int = 2000,
+    tune: int = 2000,
+    chains: int = 4,
+    fast: bool = False,
+    skip_ppc: bool = False,
+):
+    """Load panel, fit model, save trace and activity-index outputs."""
+    if fast:
+        draws, tune, chains = 100, 100, 2
 
-# Add multiprocessing guard for Windows
+    print("Loading Wave 1 tract panel...")
+    panel = load_panel(panel_path)
+    data = prepare_panel(panel)
+
+    print(f"Panel: {data['n_obs']:,} obs, {data['n_units']} tracts, {data['n_quarters']} quarters")
+    zero_frac = float((panel["complaint_count"] == 0).mean())
+    print(f"Zero-count fraction: {zero_frac:.1%}")
+
+    print("Building observation-process model...")
+    model = build_observation_model(data)
+
+    print("Sampling...")
+    trace = fit_model(model, draws=draws, tune=tune, chains=chains)
+
+    print("\nConvergence diagnostics:")
+    from src.models.bayesian_hierarchical_model_dependencies import check_convergence
+
+    diag = check_convergence(trace)
+
+    if not skip_ppc:
+        print("\nPosterior predictive check:")
+        from src.models.bayesian_hierarchical_model_dependencies import (
+            posterior_predictive_check,
+        )
+
+        posterior_predictive_check(model, trace, data["complaint_count"])
+
+    activity_index = extract_activity_index(trace, data)
+    rankings = compare_hotspot_rankings(panel, activity_index)
+
+    trace_path = OUTPUTS_DIR / "improved_bayesian_model_trace.nc"
+    az.to_netcdf(trace, str(trace_path))
+    print(f"Saved trace: {trace_path}")
+
+    model_data_path = INTERIM_DIR / "observation_model_data.csv"
+    panel.to_csv(model_data_path, index=False)
+    print(f"Saved panel copy: {model_data_path}")
+
+    activity_path = OUTPUTS_DIR / "rat_activity_index_posterior.csv"
+    activity_index.to_csv(activity_path, index=False)
+    print(f"Saved activity index: {activity_path}")
+
+    rankings_path = OUTPUTS_DIR / "hotspot_rank_comparison.csv"
+    rankings.to_csv(rankings_path)
+    print(f"Saved hotspot rank comparison: {rankings_path}")
+
+    print("\nTop 5 tracts rising in rank after bias correction:")
+    print(rankings.head(5)[["raw_rank", "adjusted_rank", "rank_change", "raw_complaints"]])
+
+    return model, trace, data, activity_index, rankings, diag
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Wave 2 observation-process model for rodent 311 complaints"
+    )
+    parser.add_argument(
+        "--panel",
+        type=Path,
+        default=DEFAULT_PANEL,
+        help="Path to rat_activity_panel_tract.csv",
+    )
+    parser.add_argument("--draws", type=int, default=2000)
+    parser.add_argument("--tune", type=int, default=2000)
+    parser.add_argument("--chains", type=int, default=4)
+    parser.add_argument(
+        "--fast",
+        action="store_true",
+        help="Short run for smoke tests (100 draws/tune, 2 chains)",
+    )
+    parser.add_argument("--skip-ppc", action="store_true", help="Skip posterior predictive check")
+    args = parser.parse_args()
+
+    run_pipeline(
+        panel_path=args.panel,
+        draws=args.draws,
+        tune=args.tune,
+        chains=args.chains,
+        fast=args.fast,
+        skip_ppc=args.skip_ppc,
+    )
+
+
 if __name__ == "__main__":
     import multiprocessing
-    multiprocessing.freeze_support() 
+
+    multiprocessing.freeze_support()
+    main()
