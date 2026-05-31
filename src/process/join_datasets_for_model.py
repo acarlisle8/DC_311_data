@@ -3,6 +3,14 @@
 Join all datasets from the datasets folder with existing data for Bayesian hierarchical model
 """
 
+import sys
+from pathlib import Path
+
+# Allow running directly: add the repo root so `src.*` imports resolve.
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
 import pandas as pd
 import geopandas as gpd
 import numpy as np
@@ -10,8 +18,17 @@ from scipy.spatial import cKDTree
 import warnings
 warnings.filterwarnings("ignore")
 
+from src.ingest.dc_open_data import (
+    load_built_environment, load_street_trees, load_tree_canopy,
+    load_parks, load_public_housing,
+)
+from src.paths import INTERIM_DIR, PROCESSED_DIR
+
+MODEL_DATA = INTERIM_DIR / "improved_model_data.csv"
+ENHANCED_OUT = PROCESSED_DIR / "enhanced_model_data.csv"
+
 print("Loading existing model data...")
-agged = pd.read_csv("improved_model_data.csv")
+agged = pd.read_csv(MODEL_DATA)
 
 print(f"Existing data shape: {agged.shape}")
 print(f"Columns: {list(agged.columns)}")
@@ -27,7 +44,7 @@ print("="*60)
 # 1. Built Environment Indicators
 print("\n1. Processing Built Environment Indicators...")
 try:
-    built_env = pd.read_csv("datasets/Built_Environment_Indicators.csv")
+    built_env = load_built_environment()
     print(f"  Shape: {built_env.shape}")
     print(f"  Columns: {list(built_env.columns)}")
     
@@ -47,7 +64,7 @@ except Exception as e:
 # 2. Urban Forestry Street Trees
 print("\n2. Processing Urban Forestry Street Trees...")
 try:
-    trees = pd.read_csv("datasets/Urban_Forestry_Street_Trees.csv")
+    trees = load_street_trees()
     print(f"  Shape: {trees.shape}")
     print(f"  Columns: {list(trees.columns)}")
     
@@ -63,7 +80,7 @@ except Exception as e:
 # 3. Urban Tree Canopy
 print("\n3. Processing Urban Tree Canopy...")
 try:
-    tree_canopy = gpd.read_file("datasets/Urban_Tree_Canopy_at_Parcel_Level_in_2020.geojson")
+    tree_canopy = load_tree_canopy()
     print(f"  Shape: {tree_canopy.shape}")
     print(f"  Columns: {list(tree_canopy.columns)}")
     
@@ -74,7 +91,7 @@ except Exception as e:
 # 4. Parks and Recreation Areas
 print("\n4. Processing Parks and Recreation Areas...")
 try:
-    parks = gpd.read_file("datasets/Parks_and_Recreation_Areas.geojson")
+    parks = load_parks()
     print(f"  Shape: {parks.shape}")
     print(f"  Columns: {list(parks.columns)}")
     
@@ -85,34 +102,13 @@ except Exception as e:
 # 5. Public Housing Areas
 print("\n5. Processing Public Housing Areas...")
 try:
-    housing = gpd.read_file("datasets/Public_Housing_Areas.geojson")
+    housing = load_public_housing()
     print(f"  Shape: {housing.shape}")
     print(f"  Columns: {list(housing.columns)}")
     
 except Exception as e:
     print(f"  Error loading Public Housing Areas: {e}")
     housing = None
-
-# 6. Census Tracts
-print("\n6. Processing Census Tracts...")
-try:
-    census_tracts = gpd.read_file("datasets/census_tract_shape/Census_Tracts_in_2020.shp")
-    print(f"  Shape: {census_tracts.shape}")
-    print(f"  Columns: {list(census_tracts.columns)}")
-    
-    # Check for tract identifier columns
-    tract_cols = [col for col in census_tracts.columns if any(x in col.lower() for x in ['tract', 'geoid', 'fips'])]
-    if tract_cols:
-        print(f"  Tract identifier columns found: {tract_cols}")
-        # Use the first tract column as the main identifier
-        census_tracts['TRACT_ID'] = census_tracts[tract_cols[0]]
-    else:
-        print("  No tract identifier found, using index")
-        census_tracts['TRACT_ID'] = census_tracts.index.astype(str)
-        
-except Exception as e:
-    print(f"  Error loading Census Tracts: {e}")
-    census_tracts = None
 
 # ============================================================================
 # CREATE SPATIAL FEATURES
@@ -201,50 +197,6 @@ if trees is not None:
         
         agged['street_trees_500m'] = tree_counts
 
-# Add census tract assignment
-if census_tracts is not None:
-    print("Adding census tract assignment...")
-    
-    # Ensure both datasets are in the same CRS
-    census_tracts_proj = census_tracts.to_crs('EPSG:4326')
-    
-    # Create a clean GeoDataFrame with just tract ID and geometry
-    tracts_for_join = gpd.GeoDataFrame(
-        census_tracts_proj[['TRACT_ID', 'geometry']].copy(),
-        crs='EPSG:4326'
-    )
-    
-    # Spatial join to assign census tracts to points
-    tract_join = gpd.sjoin(agged_gdf, tracts_for_join, how='left', predicate='within')
-    
-    # Get the tract ID for each point
-    tract_assignment = tract_join[['ZIPCODE', 'quarter', 'TRACT_ID']].drop_duplicates()
-    
-    # Merge back to main dataset
-    agged = agged.merge(tract_assignment, on=['ZIPCODE', 'quarter'], how='left')
-    
-    # For points that didn't get assigned (outside tract boundaries), use nearest tract
-    missing_tracts = agged[agged['TRACT_ID'].isna()]
-    if len(missing_tracts) > 0:
-        print(f"  {len(missing_tracts)} points outside tract boundaries, using nearest tract...")
-        
-        missing_gdf = gpd.GeoDataFrame(
-            missing_tracts, 
-            geometry=gpd.points_from_xy(missing_tracts['LONGITUDE'], missing_tracts['LATITUDE']),
-            crs='EPSG:4326'
-        )
-        
-        # Find nearest tract for each point
-        nearest_tracts = gpd.sjoin_nearest(missing_gdf, tracts_for_join, 
-                                         how='left', max_distance=1000)  # 1km max distance
-        
-        # Update the main dataset
-        for idx, row in nearest_tracts.iterrows():
-            mask = (agged['ZIPCODE'] == row['ZIPCODE']) & (agged['quarter'] == row['quarter'])
-            agged.loc[mask, 'TRACT_ID'] = row['TRACT_ID']
-    
-    print(f"  Census tract assignment completed. {agged['TRACT_ID'].notna().sum()} points assigned to tracts")
-
 # ============================================================================
 # ADD BUILT ENVIRONMENT FEATURES
 # ============================================================================
@@ -320,8 +272,6 @@ if 'tree_canopy' in agged.columns:
 built_env_features = [col for col in agged.columns if col.endswith('_built_env')]
 new_features.extend(built_env_features)
 
-# Note: Census tract (TRACT_ID) is categorical and doesn't need standardization
-
 # Standardize new features
 scaler = StandardScaler()
 for feature in new_features:
@@ -340,11 +290,11 @@ print("SAVING ENHANCED DATASET")
 print("="*60)
 
 # Save the enhanced dataset
-agged.to_csv("enhanced_model_data.csv", index=False)
-print("Saved: enhanced_model_data.csv")
+agged.to_csv(ENHANCED_OUT, index=False)
+print(f"Saved: {ENHANCED_OUT}")
 
 # Create summary of new features
-new_columns = [col for col in agged.columns if col not in pd.read_csv("improved_model_data.csv").columns]
+new_columns = [col for col in agged.columns if col not in pd.read_csv(MODEL_DATA).columns]
 print(f"\nNew features added: {len(new_columns)}")
 print("New features:")
 for col in new_columns:
@@ -357,13 +307,7 @@ print(f"Total features: {len(agged.columns)}")
 print("\n" + "="*60)
 print("DATASET JOINING COMPLETED!")
 print("="*60)
-print("Key additions:")
-print("- Census tract assignment (TRACT_ID) - primary spatial unit")
-print("- ZIP code preserved for compatibility")
-print("- Spatial features: parks, housing, trees, tree canopy")
-print("- Built environment indicators")
-print("- Seasonal and temporal features")
-print("\nNext steps:")
+print("Next steps:")
 print("1. Review the enhanced dataset")
-print("2. Update your Bayesian model to use census tracts as primary spatial unit")
+print("2. Update your Bayesian model to include new features")
 print("3. Run the improved model with enhanced data") 

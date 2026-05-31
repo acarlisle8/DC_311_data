@@ -4,6 +4,14 @@ Improved Bayesian Hierarchical Model for DC 311 Complaints
 Addresses convergence issues and implements proper hierarchical structure
 """
 
+import sys
+from pathlib import Path
+
+# Allow running directly: add the repo root so `src.*` imports resolve.
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
 import pandas as pd
 import numpy as np
 import geopandas as gpd
@@ -15,9 +23,11 @@ import arviz as az
 import warnings
 warnings.filterwarnings("ignore")
 
+from src.paths import INTERIM_DIR, OUTPUTS_DIR
+
 # Load your existing aggregated data
 print("Loading existing aggregated data...")
-agged = pd.read_csv("estimated_rat_population.csv")
+agged = pd.read_csv(INTERIM_DIR / "estimated_rat_population.csv")
 agged = agged.drop(columns= ['estimated_rats','random_extermination','rats_after_random','reactive_extermination','rats_after_reactive','needs_extermination'])
 
 # Create proper hierarchical indices
@@ -202,12 +212,14 @@ print("SAVING RESULTS")
 print("="*60)
 
 # Save the trace
-az.to_netcdf(trace, "improved_bayesian_model_trace.nc")
-print("Saved: improved_bayesian_model_trace.nc")
+trace_path = OUTPUTS_DIR / "improved_bayesian_model_trace.nc"
+az.to_netcdf(trace, str(trace_path))
+print(f"Saved: {trace_path}")
 
-# Save the enhanced dataset
-agged.to_csv("improved_model_data.csv", index=False)
-print("Saved: improved_model_data.csv")
+# Save the enhanced dataset (consumed by src/process/join_datasets*.py)
+model_data_path = INTERIM_DIR / "improved_model_data.csv"
+agged.to_csv(model_data_path, index=False)
+print(f"Saved: {model_data_path}")
 
 print("\n" + "="*60)
 print("MODEL BUILDING COMPLETED!")

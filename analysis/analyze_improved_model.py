@@ -3,6 +3,14 @@
 Analysis script for the improved Bayesian hierarchical model
 """
 
+import sys
+from pathlib import Path
+
+# Allow running directly: add the repo root so `src.*` imports resolve.
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
 import pandas as pd
 import numpy as np
 import arviz as az
@@ -11,11 +19,13 @@ import seaborn as sns
 import warnings
 warnings.filterwarnings("ignore")
 
+from src.paths import INTERIM_DIR, OUTPUTS_DIR
+
 print("Loading improved model results...")
 
 # Load the improved trace and data
-trace = az.from_netcdf("improved_bayesian_model_trace.nc")
-agged = pd.read_csv("improved_model_data.csv")
+trace = az.from_netcdf(str(OUTPUTS_DIR / "improved_bayesian_model_trace.nc"))
+agged = pd.read_csv(INTERIM_DIR / "improved_model_data.csv")
 
 print(f"Trace loaded successfully!")
 print(f"Number of chains: {trace.posterior.dims['chain']}")
@@ -186,21 +196,21 @@ print("SAVING RESULTS")
 print("="*60)
 
 # Save parameter summary
-summary.to_csv("improved_bayesian_model_summary.csv", index=True)
-print("Saved: improved_bayesian_model_summary.csv")
+summary.to_csv(OUTPUTS_DIR / "improved_bayesian_model_summary.csv", index=True)
+print(f"Saved: {OUTPUTS_DIR / 'improved_bayesian_model_summary.csv'}")
 
 # Save ZIP effects
-zip_effects_df.to_csv("improved_zip_effects.csv", index=False)
-print("Saved: improved_zip_effects.csv")
+zip_effects_df.to_csv(OUTPUTS_DIR / "improved_zip_effects.csv", index=False)
+print(f"Saved: {OUTPUTS_DIR / 'improved_zip_effects.csv'}")
 
 # Save quarter effects
-quarter_effects_df.to_csv("improved_quarter_effects.csv", index=False)
-print("Saved: improved_quarter_effects.csv")
+quarter_effects_df.to_csv(OUTPUTS_DIR / "improved_quarter_effects.csv", index=False)
+print(f"Saved: {OUTPUTS_DIR / 'improved_quarter_effects.csv'}")
 
 # Save enhanced dataset with predictions
 agged['predicted_complaints'] = predicted_complaints
-agged.to_csv("improved_model_with_predictions.csv", index=False)
-print("Saved: improved_model_with_predictions.csv")
+agged.to_csv(OUTPUTS_DIR / "improved_model_with_predictions.csv", index=False)
+print(f"Saved: {OUTPUTS_DIR / 'improved_model_with_predictions.csv'}")
 
 print("\n" + "="*60)
 print("ANALYSIS COMPLETED!")

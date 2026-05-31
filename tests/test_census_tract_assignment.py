@@ -3,21 +3,31 @@
 Test script to verify census tract assignment works correctly
 """
 
+import sys
+from pathlib import Path
+
+# Allow running directly: add the repo root so `src.*` imports resolve.
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
 import pandas as pd
 import geopandas as gpd
 import numpy as np
 
+from src.ingest.dc_open_data import load_rodent_complaints, load_census_tracts
+
 print("Testing Census Tract Assignment...")
 print("="*50)
 
-# Load the existing data
-print("Loading existing model data...")
-agged = pd.read_csv("311_City_Service_Requests_in_2015.csv")
+# Load a representative point dataset (2015 rodent complaints) from the API
+print("Loading 311 rodent complaints (2015) from DC Open Data API...")
+agged = load_rodent_complaints(2015)
 print(f"Data shape: {agged.shape}")
 
-# Load census tracts
-print("\nLoading census tracts...")
-census_tracts = gpd.read_file("datasets/census_tract_shape/Census_Tracts_in_2020.shp")
+# Load census tracts from the API
+print("\nLoading census tracts from DC Open Data API...")
+census_tracts = load_census_tracts()
 print(f"Census tracts shape: {census_tracts.shape}")
 print(f"Census tracts columns: {list(census_tracts.columns)}")
 
@@ -68,7 +78,7 @@ if tract_join['TRACT_ID'].notna().sum() > 0:
     
     # Show some sample assignments
     print("\nSample assignments:")
-    sample_assignments = tract_join[['ZIPCODE', 'quarter', 'TRACT_ID', 'LATITUDE', 'LONGITUDE']].head(10)
+    sample_assignments = tract_join[['ZIPCODE', 'TRACT_ID', 'LATITUDE', 'LONGITUDE']].head(10)
     print(sample_assignments.to_string(index=False))
 
 print("\n" + "="*50)
