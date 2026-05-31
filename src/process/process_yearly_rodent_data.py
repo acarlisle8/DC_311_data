@@ -2,7 +2,22 @@
 """
 Process each 311 file individually to avoid memory issues
 Purge non-rodent complaints and prepare for census tract assignment
+
+DEPRECATED — superseded by ``src/process/build_panel.py``.
+The hardcoded 25-ZIP ``poverty_data`` table below, with missing ZIPs filled as 0,
+is a static snapshot that mislabels unlisted areas as "no poverty" (roadmap audit
+B5). ``build_panel.py`` sources population/density from the cached decennial census
+and (with a Census key) year-varying ACS poverty/education via ``load_census_acs``.
+Kept for reference / reproducing the legacy individual-complaint extract.
 """
+
+import sys
+from pathlib import Path
+
+# Allow running directly: add the repo root so `src.*` imports resolve.
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 import pandas as pd
 import geopandas as gpd
@@ -10,6 +25,11 @@ import numpy as np
 from scipy.spatial import cKDTree
 import warnings
 warnings.filterwarnings("ignore")
+
+from src.ingest.dc_open_data import (
+    load_rodent_complaints, load_vacant_buildings, load_trash_points,
+)
+from src.paths import INTERIM_DIR
 
 print("Processing 311 files individually to avoid memory issues...")
 print("="*60)
@@ -24,12 +44,10 @@ poverty_data = pd.DataFrame({
                       3.26, 3.19, 2.40, 1.67, 0.61]
 })
 
-# Load geospatial data once
-print("Loading geospatial data...")
-vacant_land = gpd.read_file("datasets/Vacant_and_Blighted_Building_Footprints.geojson")
-trash_location = gpd.read_file("datasets/Trash_and_Recycling_Collection_Points.geojson")
-vacant_land_gdf = vacant_land.to_crs(epsg=4326)
-trash_location.to_crs(epsg=4326, inplace=True)
+# Load geospatial data once (from the DC Open Data API; returned in EPSG:4326)
+print("Loading geospatial data from DC Open Data API...")
+vacant_land_gdf = load_vacant_buildings()
+trash_location = load_trash_points()
 
 # Functions for spatial features
 def add_nearest_vacant_fast(rodents_gdf, vacant_gdf):
@@ -61,12 +79,12 @@ for year in years:
     print(f"\nProcessing {year}...")
     
     try:
-        # Load single year data
-        df = pd.read_csv(f"311_City_Service_Requests_in_{year}.csv", na_values=["NULL", "Null"])
+        # Load single year of rodent complaints (filtered server-side via the API)
+        df = load_rodent_complaints(year)
         df["Year"] = year
-        print(f"  Loaded {len(df)} total records")
-        
-        # Filter for rodent-related service requests
+        print(f"  Loaded {len(df)} rodent records (server-filtered)")
+
+        # Defensive re-filter (no-op on already-filtered data, kept for clarity)
         rodents = df[
             df["SERVICECODEDESCRIPTION"].str.lower().str.contains("rodent", na=False)
         ].copy()
@@ -76,7 +94,8 @@ for year in years:
             print(f"  No rodent complaints in {year}, skipping...")
             continue
         
-        # Merge in poverty rate using ZIP code
+        # Merge in poverty rate using ZIP code (drop complaints with no ZIP first)
+        rodents = rodents.dropna(subset=["ZIPCODE"])
         rodents["ZIPCODE"] = rodents["ZIPCODE"].astype(int)
         rodents = rodents.merge(poverty_data, on="ZIPCODE", how="left")
         rodents["poverty_rate_missing"] = rodents["poverty_rate"].isna()
@@ -132,8 +151,9 @@ if all_rodent_data:
     print(f"Total rodent complaints: {len(data_all)}")
     
     # Save the processed individual complaint data
-    data_all.to_csv("all_rodent_complaints_individual.csv", index=False)
-    print("Saved: all_rodent_complaints_individual.csv")
+    out_path = INTERIM_DIR / "all_rodent_complaints_individual.csv"
+    data_all.to_csv(out_path, index=False)
+    print(f"Saved: {out_path}")
     
     # Show summary
     print(f"\n" + "="*60)

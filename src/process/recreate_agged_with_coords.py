@@ -1,7 +1,23 @@
 #!/usr/bin/env python3
 """
 Recreate the aggregated dataframe from rodent_population_nb.ipynb but preserve latitude and longitude
+
+DEPRECATED — superseded by ``src/process/build_panel.py``.
+This script's ``groupby(...).agg(...)`` only emits ZIP x quarter cells that had a
+complaint, silently dropping every zero-count cell (research-integration roadmap
+audit B2), and it averages distance features over complaint locations (B7). Use
+``build_panel.py`` (canonical unit = census tract) instead; it materializes the
+full unit x quarter grid with true zeros and fixed-centroid covariate distances.
+Kept only for reference / reproducing the legacy ``improved_model_data_with_coords.csv``.
 """
+
+import sys
+from pathlib import Path
+
+# Allow running directly: add the repo root so `src.*` imports resolve.
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 import pandas as pd
 import geopandas as gpd
@@ -10,20 +26,25 @@ from scipy.spatial import cKDTree
 import warnings
 warnings.filterwarnings("ignore")
 
+from src.ingest.dc_open_data import (
+    load_rodent_complaints, load_vacant_buildings, load_trash_points,
+)
+from src.paths import INTERIM_DIR
+
 print("Recreating aggregated dataframe with coordinates...")
 print("="*60)
 
-# Load all datasets from 2015 to 2024
+# Load rodent complaints from 2015 to 2024 (filtered server-side via the API)
 years = list(range(2015, 2025))
 data_by_year = []
 
-print("Loading 311 data by year...")
+print("Loading 311 rodent data by year from DC Open Data API...")
 for year in years:
     try:
-        df = pd.read_csv(f"311_City_Service_Requests_in_{year}.csv", na_values=["NULL", "Null"])
+        df = load_rodent_complaints(year)
         df["Year"] = year
         data_by_year.append(df)
-        print(f"  Loaded {year}: {len(df)} records")
+        print(f"  Loaded {year}: {len(df)} rodent records")
     except Exception as e:
         print(f"  Could not load {year}: {e}")
 
@@ -55,7 +76,8 @@ rodents = data_all[
 ].copy()
 print(f"Rodent complaints: {len(rodents)}")
 
-# Merge in poverty rate using ZIP code
+# Merge in poverty rate using ZIP code (drop complaints with no ZIP first)
+rodents = rodents.dropna(subset=["ZIPCODE"])
 rodents["ZIPCODE"] = rodents["ZIPCODE"].astype(int)
 rodents = rodents.merge(poverty_data, on="ZIPCODE", how="left")
 rodents["poverty_rate_missing"] = rodents["poverty_rate"].isna()
@@ -75,16 +97,14 @@ rodents.drop(columns=[col for col in cols_to_drop if col in rodents.columns], in
 rodents = rodents.dropna(subset=["LATITUDE", "LONGITUDE"])
 print(f"After dropping invalid coordinates: {len(rodents)}")
 
-# Load and prepare geospatial vacant building dataset
-print("Loading geospatial data...")
-vacant_land = gpd.read_file("datasets/Vacant_and_Blighted_Building_Footprints.geojson")
+# Load and prepare geospatial vacant building dataset (DC API; EPSG:4326)
+print("Loading geospatial data from DC Open Data API...")
+vacant_land_gdf = load_vacant_buildings()
 rodents_gdf = gpd.GeoDataFrame(rodents, geometry=gpd.points_from_xy(rodents["LONGITUDE"], rodents["LATITUDE"]))
 rodents_gdf.set_crs(epsg=4326, inplace=True)
-vacant_land_gdf = vacant_land.to_crs(epsg=4326)
 
 # Load and prepare geospatial trash pickup points
-trash_location = gpd.read_file("datasets/Trash_and_Recycling_Collection_Points.geojson")
-trash_location.to_crs(epsg=4326, inplace=True)
+trash_location = load_trash_points()
 
 # Project to metric CRS for distance calculations
 rodents_proj = rodents_gdf.to_crs(epsg=3857)
@@ -158,8 +178,9 @@ print(f"Final aggregated data shape: {agged.shape}")
 print(f"Columns: {list(agged.columns)}")
 
 # Save the enhanced aggregated data
-agged.to_csv("improved_model_data_with_coords.csv", index=False)
-print("Saved: improved_model_data_with_coords.csv")
+out_path = INTERIM_DIR / "improved_model_data_with_coords.csv"
+agged.to_csv(out_path, index=False)
+print(f"Saved: {out_path}")
 
 # Summary statistics
 print("\n" + "="*60)

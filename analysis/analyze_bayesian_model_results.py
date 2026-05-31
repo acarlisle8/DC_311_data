@@ -3,16 +3,26 @@
 Analysis script for the improved Bayesian hierarchical model results
 """
 
+import sys
+from pathlib import Path
+
+# Allow running directly: add the repo root so `src.*` imports resolve.
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
 import pandas as pd
 import numpy as np
 import arviz as az
 import matplotlib.pyplot as plt
 import seaborn as sns
 
+from src.paths import INTERIM_DIR, OUTPUTS_DIR
+
 # Load the trace and data
 print("Loading model results...")
-trace = az.from_netcdf("improved_bayesian_model_trace.nc")
-agged = pd.read_csv("estimated_rat_population.csv")
+trace = az.from_netcdf(str(OUTPUTS_DIR / "improved_bayesian_model_trace.nc"))
+agged = pd.read_csv(INTERIM_DIR / "estimated_rat_population.csv")
 
 # ============================================================================
 # CONVERGENCE DIAGNOSTICS
@@ -219,16 +229,16 @@ print("SAVING ANALYSIS RESULTS")
 print("="*60)
 
 # Save ZIP effects
-zip_effects_df.to_csv("zip_code_effects.csv", index=False)
-print("Saved: zip_code_effects.csv")
+zip_effects_df.to_csv(OUTPUTS_DIR / "zip_code_effects.csv", index=False)
+print(f"Saved: {OUTPUTS_DIR / 'zip_code_effects.csv'}")
 
 # Save quarter effects
-quarter_effects_df.to_csv("quarter_effects.csv", index=False)
-print("Saved: quarter_effects.csv")
+quarter_effects_df.to_csv(OUTPUTS_DIR / "quarter_effects.csv", index=False)
+print(f"Saved: {OUTPUTS_DIR / 'quarter_effects.csv'}")
 
 # Save model summary
-summary.to_csv("improved_bayesian_model_summary.csv", index=True)
-print("Saved: improved_bayesian_model_summary.csv")
+summary.to_csv(OUTPUTS_DIR / "improved_bayesian_model_summary.csv", index=True)
+print(f"Saved: {OUTPUTS_DIR / 'improved_bayesian_model_summary.csv'}")
 
 print("\n" + "="*60)
 print("ANALYSIS COMPLETED!")

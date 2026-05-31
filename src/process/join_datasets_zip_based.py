@@ -4,6 +4,14 @@ Join all datasets from the datasets folder with existing data for Bayesian hiera
 Modified to handle ZIP code level aggregation and census tract assignment
 """
 
+import sys
+from pathlib import Path
+
+# Allow running directly: add the repo root so `src.*` imports resolve.
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
 import pandas as pd
 import geopandas as gpd
 import numpy as np
@@ -11,8 +19,17 @@ from scipy.spatial import cKDTree
 import warnings
 warnings.filterwarnings("ignore")
 
+from src.ingest.dc_open_data import (
+    load_rodent_complaints, load_built_environment, load_street_trees,
+    load_tree_canopy, load_parks, load_public_housing, load_census_tracts,
+)
+from src.paths import INTERIM_DIR, PROCESSED_DIR
+
+MODEL_DATA = INTERIM_DIR / "improved_model_data.csv"
+ENHANCED_OUT = PROCESSED_DIR / "enhanced_model_data.csv"
+
 print("Loading existing model data...")
-agged = pd.read_csv("improved_model_data.csv")
+agged = pd.read_csv(MODEL_DATA)
 
 print(f"Existing data shape: {agged.shape}")
 print(f"Columns: {list(agged.columns)}")
@@ -34,9 +51,9 @@ try:
     sample_data = []
     for year in [2020, 2021, 2022]:  # Use recent years
         try:
-            df = pd.read_csv(f"311_City_Service_Requests_in_{year}.csv")
-            # Filter for rodent complaints and get coordinates
-            rodent_data = df[df['SERVICETYPECODEDESCRIPTION'].str.contains('rodent', case=False, na=False)]
+            # Rodent complaints (server-filtered via the API) provide
+            # representative coordinates for each ZIP code.
+            rodent_data = load_rodent_complaints(year)
             if len(rodent_data) > 0:
                 sample_data.append(rodent_data[['ZIPCODE', 'LATITUDE', 'LONGITUDE']].dropna())
         except Exception as e:
@@ -84,7 +101,7 @@ print("="*60)
 # 1. Built Environment Indicators
 print("\n1. Processing Built Environment Indicators...")
 try:
-    built_env = pd.read_csv("datasets/Built_Environment_Indicators.csv")
+    built_env = load_built_environment()
     print(f"  Shape: {built_env.shape}")
     print(f"  Columns: {list(built_env.columns)}")
     
@@ -104,7 +121,7 @@ except Exception as e:
 # 2. Urban Forestry Street Trees
 print("\n2. Processing Urban Forestry Street Trees...")
 try:
-    trees = pd.read_csv("datasets/Urban_Forestry_Street_Trees.csv")
+    trees = load_street_trees()
     print(f"  Shape: {trees.shape}")
     print(f"  Columns: {list(trees.columns)}")
     
@@ -120,7 +137,7 @@ except Exception as e:
 # 3. Urban Tree Canopy
 print("\n3. Processing Urban Tree Canopy...")
 try:
-    tree_canopy = gpd.read_file("datasets/Urban_Tree_Canopy_at_Parcel_Level_in_2020.geojson")
+    tree_canopy = load_tree_canopy()
     print(f"  Shape: {tree_canopy.shape}")
     print(f"  Columns: {list(tree_canopy.columns)}")
     
@@ -131,7 +148,7 @@ except Exception as e:
 # 4. Parks and Recreation Areas
 print("\n4. Processing Parks and Recreation Areas...")
 try:
-    parks = gpd.read_file("datasets/Parks_and_Recreation_Areas.geojson")
+    parks = load_parks()
     print(f"  Shape: {parks.shape}")
     print(f"  Columns: {list(parks.columns)}")
     
@@ -142,7 +159,7 @@ except Exception as e:
 # 5. Public Housing Areas
 print("\n5. Processing Public Housing Areas...")
 try:
-    housing = gpd.read_file("datasets/Public_Housing_Areas.geojson")
+    housing = load_public_housing()
     print(f"  Shape: {housing.shape}")
     print(f"  Columns: {list(housing.columns)}")
     
@@ -153,7 +170,7 @@ except Exception as e:
 # 6. Census Tracts
 print("\n6. Processing Census Tracts...")
 try:
-    census_tracts = gpd.read_file("datasets/census_tract_shape/Census_Tracts_in_2020.shp")
+    census_tracts = load_census_tracts()
     print(f"  Shape: {census_tracts.shape}")
     print(f"  Columns: {list(census_tracts.columns)}")
     
@@ -397,11 +414,11 @@ print("SAVING ENHANCED DATASET")
 print("="*60)
 
 # Save the enhanced dataset
-agged.to_csv("enhanced_model_data.csv", index=False)
-print("Saved: enhanced_model_data.csv")
+agged.to_csv(ENHANCED_OUT, index=False)
+print(f"Saved: {ENHANCED_OUT}")
 
 # Create summary of new features
-new_columns = [col for col in agged.columns if col not in pd.read_csv("improved_model_data.csv").columns]
+new_columns = [col for col in agged.columns if col not in pd.read_csv(MODEL_DATA).columns]
 print(f"\nNew features added: {len(new_columns)}")
 print("New features:")
 for col in new_columns:

@@ -13,8 +13,11 @@ dependencies:
   - pandas
   - matplotlib
   - scikit-learn
+  - scipy          # cKDTree nearest-neighbour distances in build_panel.py
   - shapely
   - fiona
   - gdal
   - rtree
+  - libpysal       # real spatial-adjacency weights for the CAR model (Wave 3)
+  - requests
   - pip

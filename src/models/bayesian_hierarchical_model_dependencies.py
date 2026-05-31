@@ -8,6 +8,13 @@ For DC 311 Complaints Analysis
 # CORE BAYESIAN MODELING DEPENDENCIES
 # =============================================================================
 
+# Allow running directly: add the repo root so `src.*` imports resolve.
+import sys as _sys
+from pathlib import Path as _Path
+_REPO_ROOT = _Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in _sys.path:
+    _sys.path.insert(0, str(_REPO_ROOT))
+
 # PyMC ecosystem for Bayesian modeling
 import pymc as pm
 import arviz as az
@@ -95,23 +102,27 @@ import time
 # CUSTOM FUNCTIONS FOR DATA PREPARATION
 # =============================================================================
 
-def load_311_data(years=None):
+def load_311_data(years=None, rodent_only=False):
     """
-    Load 311 complaint data for specified years
+    Load 311 complaint data for specified years from the DC Open Data API.
+
+    Set ``rodent_only=True`` to filter to rodent complaints server-side
+    (much smaller download).
     """
+    from src.ingest.dc_open_data import load_311
+
     if years is None:
         years = list(range(2019, 2025))
-    
+
     data_by_year = []
     for year in years:
         try:
-            filename = f"311_City_Service_Requests_in_{year}.csv"
-            df = pd.read_csv(filename, na_values=["NULL", "Null"])
+            df = load_311(year, rodent_only=rodent_only)
             df["Year"] = year
             data_by_year.append(df)
             logger.info(f"Loaded {len(df)} records from {year}")
-        except FileNotFoundError:
-            logger.warning(f"File not found: {filename}")
+        except Exception as exc:
+            logger.warning(f"Could not load 311 data for {year}: {exc}")
     
     if data_by_year:
         # Find common columns
