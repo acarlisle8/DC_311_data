@@ -29,6 +29,7 @@ from src.models.improved_bayesian_hierarchical_model import (
     prepare_panel,
 )
 from src.paths import INTERIM_DIR, OUTPUTS_DIR
+from src import tracking
 
 TRACE_PATH = OUTPUTS_DIR / "improved_bayesian_model_trace.nc"
 PANEL_PATH = INTERIM_DIR / "observation_model_data.csv"
@@ -127,9 +128,23 @@ def main():
     predicted = np.exp(log_mu)
     actual = panel["complaint_count"].to_numpy()
 
-    print(f"  Correlation: {np.corrcoef(predicted, actual)[0, 1]:.3f}")
-    print(f"  RMSE:        {np.sqrt(np.mean((predicted - actual) ** 2)):.2f}")
-    print(f"  MAE:         {np.mean(np.abs(predicted - actual)):.2f}")
+    fit_corr = float(np.corrcoef(predicted, actual)[0, 1])
+    fit_rmse = float(np.sqrt(np.mean((predicted - actual) ** 2)))
+    fit_mae = float(np.mean(np.abs(predicted - actual)))
+    print(f"  Correlation: {fit_corr:.3f}")
+    print(f"  RMSE:        {fit_rmse:.2f}")
+    print(f"  MAE:         {fit_mae:.2f}")
+
+    # Log summary stats + hotspot stability to the active MLflow run, if any.
+    # (When the analysis runs standalone there is no active run and these no-op.)
+    tracking.log_hotspot_comparison(rankings)
+    tracking.log_metrics(
+        {
+            "analysis_fit_correlation": fit_corr,
+            "analysis_fit_rmse": fit_rmse,
+            "analysis_fit_mae": fit_mae,
+        }
+    )
 
     print("\n" + "=" * 60)
     print("SAVING RESULTS")

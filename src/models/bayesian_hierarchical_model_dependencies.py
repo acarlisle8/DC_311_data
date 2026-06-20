@@ -212,8 +212,8 @@ def check_convergence(trace, rhat_threshold=1.01, ess_threshold=400, var_names=N
     rhat = az.rhat(trace, var_names=var_names)
     ess = az.ess(trace, var_names=var_names)
 
-    max_rhat = float(rhat.max())
-    min_ess = float(ess.min())
+    max_rhat = float(rhat.to_array().max())
+    min_ess = float(ess.to_array().min())
     converged = max_rhat <= rhat_threshold and min_ess >= ess_threshold
 
     print("R-hat (max):", f"{max_rhat:.4f}", f"(threshold {rhat_threshold})")

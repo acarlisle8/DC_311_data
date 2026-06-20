@@ -28,6 +28,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from src.paths import INTERIM_DIR, OUTPUTS_DIR
+from src import tracking
 
 DEFAULT_PANEL = INTERIM_DIR / "rat_activity_panel_tract.csv"
 OBSERVED_VAR = "complaints_observed"
@@ -64,6 +65,30 @@ def _ensure_scaled_columns(panel: pd.DataFrame) -> pd.DataFrame:
     return panel
 
 
+def _filter_special_tracts(panel: pd.DataFrame) -> pd.DataFrame:
+    """Drop non-residential 98xx census tracts (Mall/parks/institutional).
+
+    These tracts have near-zero *residential* population, so the population
+    exposure offset (``log_exposure``) is invalid: a handful of residents
+    against hundreds of complaints from daytime/visitor activity yields a wildly
+    inflated activity index (e.g. 11001980000: pop 176, 301 complaints) that
+    dominates the hotspot ranking spuriously. ``unit_index`` is re-factorized so
+    it stays contiguous (the model uses it as a direct array index).
+    """
+    geoid = panel["GEOID"].astype(str)
+    mask = geoid.str[5:7] == "98"  # 6-digit tract code 9800xx-9899xx
+    n = int(mask.sum())
+    if n:
+        dropped = sorted(geoid[mask].unique())
+        panel = panel.loc[~mask].copy()
+        panel["unit_index"] = pd.factorize(panel["GEOID"])[0]
+        print(
+            f"  [filter] dropped {len(dropped)} non-residential 98xx tract(s) "
+            f"{dropped} ({n} rows) — population exposure invalid"
+        )
+    return panel
+
+
 def load_panel(path: Path | str = DEFAULT_PANEL) -> pd.DataFrame:
     """Load the Wave 1 tract activity panel."""
     path = Path(path)
@@ -73,6 +98,7 @@ def load_panel(path: Path | str = DEFAULT_PANEL) -> pd.DataFrame:
         )
     panel = pd.read_csv(path)
     panel["quarter"] = pd.to_datetime(panel["quarter"])
+    panel = _filter_special_tracts(panel)
     panel = _ensure_scaled_columns(panel)
     missing = [c for c in REQUIRED_COLS if c not in panel.columns]
     if missing:
@@ -96,14 +122,27 @@ def prepare_panel(panel: pd.DataFrame) -> dict:
     unit_idx = panel["unit_index"].to_numpy(dtype=np.int32)
     quarter_idx = panel["quarter_index"].to_numpy(dtype=np.int32)
 
-    # Per-unit environmental covariates (constant over time within tract).
+    # Per-unit covariates that are CONSTANT over time within a tract (distances
+    # from fixed centroids; decennial density). These have no within-tract
+    # variation, so they identify only from between-tract differences and must
+    # enter via the tract baseline (not as terms competing with a free tract
+    # intercept). Time-varying ACS covariates (poverty, education) stay per-obs.
     unit_table = (
         panel.groupby("unit_index", as_index=False)
-        .first()[["unit_index", "GEOID", "distance_to_vacant_m_scaled", "distance_to_trash_m_scaled"]]
+        .first()[
+            [
+                "unit_index",
+                "GEOID",
+                "distance_to_vacant_m_scaled",
+                "distance_to_trash_m_scaled",
+                "population_density_scaled",
+            ]
+        ]
         .sort_values("unit_index")
     )
     vacant_by_unit = unit_table["distance_to_vacant_m_scaled"].to_numpy()
     trash_by_unit = unit_table["distance_to_trash_m_scaled"].to_numpy()
+    density_by_unit = unit_table["population_density_scaled"].to_numpy()
     geoid_by_unit = unit_table["GEOID"].astype(str).to_numpy()
 
     return {
@@ -117,6 +156,7 @@ def prepare_panel(panel: pd.DataFrame) -> dict:
         "complaint_count": panel["complaint_count"].to_numpy(),
         "vacant_by_unit": vacant_by_unit,
         "trash_by_unit": trash_by_unit,
+        "density_by_unit": density_by_unit,
         "geoid_by_unit": geoid_by_unit,
         "poverty_scaled": panel["poverty_rate_scaled"].to_numpy(),
         "education_scaled": panel["pct_bachelors_plus_scaled"].to_numpy(),
@@ -131,40 +171,79 @@ def build_observation_model(data: dict):
     unit_idx = data["unit_idx"]
     quarter_idx = data["quarter_idx"]
 
+    # Each absolute quarter maps to a season (quarter-of-year) and a year. The
+    # latent temporal signal is decomposed into shared season + year components
+    # that all tracts share, replacing the saturated per-tract random walk
+    # (~8,200 free states, weakly identified) with ~225 well-identified params.
+    season_of_q = (np.arange(n_quarters) % 4).astype("int64")
+    year_of_q = (np.arange(n_quarters) // 4).astype("int64")
+    n_years = int(year_of_q.max()) + 1
+
     with pm.Model() as model:
         # ------------------------------------------------------------------
-        # Latent log-activity: independent random walk over time per unit (B9).
+        # Latent log-activity = global level + tract baseline + shared seasonal
+        # + shared year (trend) + environment. This reduced structure is the
+        # fix for the over-parameterized per-cell RW (centered: R-hat 1.12;
+        # non-centered: max tree depth, 87 min). Effects are ZeroSumNormal so
+        # the global level lives entirely in ``mu_a`` (no additive-level ridge);
+        # hierarchical scales are estimated.
         # ------------------------------------------------------------------
-        activity_sigma = pm.HalfNormal("activity_sigma", sigma=0.5)
-        log_activity = pm.GaussianRandomWalk(
-            "log_activity",
-            sigma=activity_sigma,
-            init_dist=pm.Normal.dist(0, 1),
-            shape=(n_units, n_quarters),
-        )
+        mu_a = pm.Normal("mu_a", mu=0, sigma=5)
 
-        # Built-environment effects on latent activity (unit-level, constant).
+        # Tract-constant covariates predict the MEAN of the tract baseline
+        # (hierarchical regression on group-level covariates). Entering them
+        # here — rather than as separate additive terms beside a free tract
+        # intercept — removes the collinearity ridge that left these slopes
+        # weakly identified (ESS ~150) while a free ZeroSumNormal intercept
+        # absorbed the same between-tract variance. ``vacant``/``trash``/
+        # ``density`` are time-invariant, so this is their only identified role.
         vacancy_beta = pm.Normal("vacancy_beta", mu=0, sigma=1)
         trash_beta = pm.Normal("trash_beta", mu=0, sigma=1)
-        env_effect = vacancy_beta * data["vacant_by_unit"][unit_idx] + trash_beta * data[
-            "trash_by_unit"
-        ][unit_idx]
+        density_beta = pm.Normal("density_beta", mu=0, sigma=1)
+        tract_mu = (
+            mu_a
+            + vacancy_beta * data["vacant_by_unit"]
+            + trash_beta * data["trash_by_unit"]
+            + density_beta * data["density_by_unit"]
+        )
 
-        latent_log_rate = log_activity[unit_idx, quarter_idx] + env_effect
+        # Residual tract baseline around that regression mean, non-centered.
+        sigma_tract = pm.HalfNormal("sigma_tract", sigma=1.0)
+        tract_z = pm.Normal("tract_z", mu=0, sigma=1, shape=n_units)
+        tract_effect = pm.Deterministic("tract_effect", tract_mu + tract_z * sigma_tract)
+
+        # Shared temporal structure (well-identified: varies within tract).
+        sigma_season = pm.HalfNormal("sigma_season", sigma=1.0)
+        season_effect = pm.ZeroSumNormal("season_effect", sigma=sigma_season, shape=4)
+
+        sigma_year = pm.HalfNormal("sigma_year", sigma=1.0)
+        year_effect = pm.ZeroSumNormal("year_effect", sigma=sigma_year, shape=n_years)
+
+        # Bias-corrected latent activity per tract x quarter. Kept as a
+        # (n_units, n_quarters) Deterministic named ``log_activity`` so the
+        # downstream activity-index / hotspot extraction is unchanged.
+        log_activity = pm.Deterministic(
+            "log_activity",
+            tract_effect[:, None]
+            + season_effect[season_of_q][None, :]
+            + year_effect[year_of_q][None, :],
+        )
+
+        latent_log_rate = log_activity[unit_idx, quarter_idx]
 
         # ------------------------------------------------------------------
         # Reporting / detection propensity (socioeconomic bias correction).
+        # Only the TIME-VARYING ACS covariates remain here (poverty, education):
+        # they vary within tract across years, so they are identified separately
+        # from the tract baseline. No global intercept (absorbed into ``mu_a``).
+        # Density moved into the tract baseline above (it is tract-constant).
         # ------------------------------------------------------------------
-        reporting_intercept = pm.Normal("reporting_intercept", mu=0, sigma=1)
         poverty_beta = pm.Normal("poverty_reporting_beta", mu=0, sigma=1)
         education_beta = pm.Normal("education_reporting_beta", mu=0, sigma=1)
-        density_beta = pm.Normal("density_reporting_beta", mu=0, sigma=1)
 
         log_reporting = (
-            reporting_intercept
-            + poverty_beta * data["poverty_scaled"]
+            poverty_beta * data["poverty_scaled"]
             + education_beta * data["education_scaled"]
-            + density_beta * data["density_scaled"]
         )
 
         # ------------------------------------------------------------------
@@ -269,61 +348,117 @@ def run_pipeline(
     draws: int = 2000,
     tune: int = 2000,
     chains: int = 4,
+    target_accept: float = 0.95,
     fast: bool = False,
     skip_ppc: bool = False,
 ):
-    """Load panel, fit model, save trace and activity-index outputs."""
+    """Load panel, fit model, save trace and activity-index outputs.
+
+    The whole run is wrapped in an MLflow run (experiment ``dc_rodent_wave2``)
+    that logs panel metadata, model params, convergence diagnostics, PPC
+    metrics, and output artifacts. All MLflow interaction is isolated in
+    ``src.tracking`` and is a no-op if MLflow is unavailable, so the model
+    always runs even without tracking.
+    """
     if fast:
         draws, tune, chains = 100, 100, 2
 
-    print("Loading Wave 1 tract panel...")
-    panel = load_panel(panel_path)
-    data = prepare_panel(panel)
+    run_name = "wave2-fit-fast" if fast else "wave2-fit"
+    with tracking.start_run(run_name=run_name):
+        # --- tracking: tag run provenance (git, wave, timestamp) ---------
+        tracking.tag_run(wave="wave2")
 
-    print(f"Panel: {data['n_obs']:,} obs, {data['n_units']} tracts, {data['n_quarters']} quarters")
-    zero_frac = float((panel["complaint_count"] == 0).mean())
-    print(f"Zero-count fraction: {zero_frac:.1%}")
+        print("Loading Wave 1 tract panel...")
+        panel = load_panel(panel_path)
+        data = prepare_panel(panel)
 
-    print("Building observation-process model...")
-    model = build_observation_model(data)
+        print(f"Panel: {data['n_obs']:,} obs, {data['n_units']} tracts, {data['n_quarters']} quarters")
+        zero_frac = float((panel["complaint_count"] == 0).mean())
+        print(f"Zero-count fraction: {zero_frac:.1%}")
 
-    print("Sampling...")
-    trace = fit_model(model, draws=draws, tune=tune, chains=chains)
-
-    print("\nConvergence diagnostics:")
-    from src.models.bayesian_hierarchical_model_dependencies import check_convergence
-
-    diag = check_convergence(trace)
-
-    if not skip_ppc:
-        print("\nPosterior predictive check:")
-        from src.models.bayesian_hierarchical_model_dependencies import (
-            posterior_predictive_check,
+        # --- tracking: panel metadata + model params before sampling -----
+        tracking.log_panel_metadata(panel)
+        tracking.log_model_params(
+            {
+                "draws": draws,
+                "tune": tune,
+                "chains": chains,
+                "target_accept": target_accept,
+                "random_seed": 42,
+                "likelihood": "Poisson",
+                "latent_process": "shared_season_year_plus_tract_intercept",
+                "reporting_propensity_covariates": [
+                    "poverty_rate",
+                    "pct_bachelors_plus",
+                ],
+                "tract_baseline_covariates": [
+                    "distance_to_vacant_m",
+                    "distance_to_trash_m",
+                    "population_density",
+                ],
+                "fast": fast,
+            }
         )
 
-        posterior_predictive_check(model, trace, data["complaint_count"])
+        print("Building observation-process model...")
+        model = build_observation_model(data)
 
-    activity_index = extract_activity_index(trace, data)
-    rankings = compare_hotspot_rankings(panel, activity_index)
+        print("Sampling...")
+        trace = fit_model(model, draws=draws, tune=tune, chains=chains, target_accept=target_accept)
 
-    trace_path = OUTPUTS_DIR / "improved_bayesian_model_trace.nc"
-    az.to_netcdf(trace, str(trace_path))
-    print(f"Saved trace: {trace_path}")
+        # Persist the trace IMMEDIATELY, before any diagnostics. Computing R-hat
+        # over the wide ``log_activity`` deterministic spikes memory and has twice
+        # OOM-killed the process mid-diagnostic, losing the entire expensive run.
+        # Saving first makes the samples recoverable no matter what follows.
+        trace_path = OUTPUTS_DIR / "improved_bayesian_model_trace.nc"
+        az.to_netcdf(trace, str(trace_path))
+        print(f"Saved trace: {trace_path}")
 
-    model_data_path = INTERIM_DIR / "observation_model_data.csv"
-    panel.to_csv(model_data_path, index=False)
-    print(f"Saved panel copy: {model_data_path}")
+        model_data_path = INTERIM_DIR / "observation_model_data.csv"
+        panel.to_csv(model_data_path, index=False)
+        print(f"Saved panel copy: {model_data_path}")
 
-    activity_path = OUTPUTS_DIR / "rat_activity_index_posterior.csv"
-    activity_index.to_csv(activity_path, index=False)
-    print(f"Saved activity index: {activity_path}")
+        # Diagnostics exclude the 8,200-element ``log_activity`` deterministic
+        # (its convergence is implied by its component params) to keep R-hat /
+        # ESS memory bounded.
+        diag_vars = [v for v in trace.posterior.data_vars if v != "log_activity"]
 
-    rankings_path = OUTPUTS_DIR / "hotspot_rank_comparison.csv"
-    rankings.to_csv(rankings_path)
-    print(f"Saved hotspot rank comparison: {rankings_path}")
+        print("\nConvergence diagnostics:")
+        from src.models.bayesian_hierarchical_model_dependencies import check_convergence
 
-    print("\nTop 5 tracts rising in rank after bias correction:")
-    print(rankings.head(5)[["raw_rank", "adjusted_rank", "rank_change", "raw_complaints"]])
+        diag = check_convergence(trace, var_names=diag_vars)
+
+        # --- tracking: convergence diagnostics after sampling ------------
+        tracking.log_convergence(trace, var_names=diag_vars)
+
+        if not skip_ppc:
+            print("\nPosterior predictive check:")
+            from src.models.bayesian_hierarchical_model_dependencies import (
+                posterior_predictive_check,
+            )
+
+            ppc_result = posterior_predictive_check(model, trace, data["complaint_count"])
+
+            # --- tracking: PPC metrics after posterior predictive check --
+            tracking.log_ppc_metrics(ppc_result["ppc"], data["complaint_count"])
+
+        activity_index = extract_activity_index(trace, data)
+        rankings = compare_hotspot_rankings(panel, activity_index)
+
+        activity_path = OUTPUTS_DIR / "rat_activity_index_posterior.csv"
+        activity_index.to_csv(activity_path, index=False)
+        print(f"Saved activity index: {activity_path}")
+
+        rankings_path = OUTPUTS_DIR / "hotspot_rank_comparison.csv"
+        rankings.to_csv(rankings_path)
+        print(f"Saved hotspot rank comparison: {rankings_path}")
+
+        # --- tracking: hotspot stability + artifacts after saving --------
+        tracking.log_hotspot_comparison(rankings)
+        tracking.log_artifacts(OUTPUTS_DIR)
+
+        print("\nTop 5 tracts rising in rank after bias correction:")
+        print(rankings.head(5)[["raw_rank", "adjusted_rank", "rank_change", "raw_complaints"]])
 
     return model, trace, data, activity_index, rankings, diag
 
@@ -341,6 +476,7 @@ def main():
     parser.add_argument("--draws", type=int, default=2000)
     parser.add_argument("--tune", type=int, default=2000)
     parser.add_argument("--chains", type=int, default=4)
+    parser.add_argument("--target-accept", type=float, default=0.95)
     parser.add_argument(
         "--fast",
         action="store_true",
@@ -354,6 +490,7 @@ def main():
         draws=args.draws,
         tune=args.tune,
         chains=args.chains,
+        target_accept=args.target_accept,
         fast=args.fast,
         skip_ppc=args.skip_ppc,
     )
