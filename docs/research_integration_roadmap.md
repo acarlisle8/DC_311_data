@@ -29,7 +29,7 @@ future Integrated Population Model (§9) but do not claim one.
 | Model 311 as an **observation process**, not truth; correct reporting bias (§Rec 1) | Response is raw `complaint_count`; the latent state in the notebook was dropped in the "improved" model | No latent abundance, no exposure offset, no reporting-bias term |
 | **Hierarchical state-space backbone**; prefer **zero-inflated Poisson** over NB N-mixture (§Rec 2) | Poisson / NegBin GLM, NB auto-selected by a marginal var/mean test | No detection/observation layer; no ZIP; likelihood chosen by a flawed test |
 | **CAR-Poisson** spatial autocorrelation (§5, Walsh 2014) | `pm.CAR` commented out; weights matrix is fake (index-order) | Real spatial structure absent |
-| Use **inspection ground-truth** to de-bias complaints (§3, §Rec 1) | `INSPECTIONFLAG` / `INSPECTIONDATE` present in raw 311, dropped during processing | Second observation stream ignored |
+| Use **inspection ground-truth** to de-bias complaints (§3, §Rec 1) | `INSPECTIONFLAG` / `INSPECTIONDATE` columns exist in raw 311 but are **null across 2016–2024** (only 2015), and DC publishes **no separate inspection-outcome dataset** (verified 2026-06-14, B12) | No usable second observation stream exists in open data |
 | **Sanitation/garbage 311** as a leading indicator (~7-day lag) (§3, Chicago) | Not ingested | Missing covariate |
 | **Climate / temperature** signal (§3, *Science Advances* 2025 — DC is the #1 riser) | Not ingested | Missing covariate |
 | Covariates: **metro/subway proximity, education, vacant housing, population density** (§5, Walsh) | Only `distance_to_vacant_m` + `poverty_rate` (parks/trees in the enhanced pipeline) | Metro, education, population density missing |
@@ -141,8 +141,20 @@ kwarg to `pm.sample_posterior_predictive`. **Fix:** repair these helpers when fi
   populates `INSPECTIONFLAG` in **2015** (1,765 of 1,779 records; integer 1/0) and a trace of 2019
   — it is *empty for 2016–2024*, and `INSPECTIONDATE` is essentially never populated. One year of
   coverage cannot support a panel-wide second-observation stream, so **Wave 2 drops the inspection
-  component** unless DC's separate rodent inspection/abatement dataset can be sourced. `build_panel.py`
-  reports this coverage at runtime instead of shipping a silently near-empty column.
+  component**. `build_panel.py` reports this coverage at runtime instead of shipping a silently
+  near-empty column.
+  **Stronger finding (2026-06-14, verified via API):** the hoped-for "separate rodent
+  inspection/abatement dataset" *does not exist in open form*. DC's published
+  "Rodent Inspection and Treatment in Last 30 Days" (AGOL item `f289da88487e465ca76ca71ef87db76e`,
+  service `DCGIS_APPS/SR_30days_Open/MapServer/40`) is just a **30-day rolling slice of the same 311
+  rodent service-request feed** — identical schema, and `INSPECTIONFLAG` / `INSPECTIONDATE` /
+  `INSPECTORNAME` are **0% populated even in the live feed** (verified on a 1,751-row window,
+  2024-08-16→09-15). Only `SERVICEORDERSTATUS` (Open/Closed) and `RESOLUTIONDATE` are populated — i.e.
+  closure/resolution-time, never an inspection *outcome* ("found burrows"). The other published rodent
+  layers (`Fiscal_Year_2025_Rodent_Control_SRs`, by-Ward/Zip aggregates, hotspot layers) are FY2025-only
+  and also carry no outcomes. So the inspection-result fields are *never published*, not merely
+  2015-only. A genuine second observation stream would require a FOIA / direct request to DC DOH's
+  Rodent Control Division — there is no open-data path to it.
 - **Temperature/seasonality is partly a reporting artifact.** Warm-month increases mix true activity
   with greater outdoor human exposure and reporting (§3). Separate seasonal *reporting* from seasonal
   *abundance*; do not attribute the whole seasonal swing to rats.
@@ -176,9 +188,11 @@ module (Wave 5) are largely independent and can proceed in parallel once Wave 1 
   temporal process, B9); observed complaints as
   `Poisson(population_exposure · detection · exp(abundance))`, using the panel's `log_exposure`
   offset, where `detection`/reporting depends on socioeconomics (poverty, education, density).
-- ~~Add `INSPECTIONFLAG`/`INSPECTIONDATE` as a second biased observation~~ — **dropped:** the feed
-  only populates inspections in 2015 (see B12). Bias correction therefore rests on the exposure
-  offset + socioeconomic propensity, unless DC's separate rodent-inspection dataset is sourced first.
+- ~~Add `INSPECTIONFLAG`/`INSPECTIONDATE` as a second biased observation~~ — **dropped, permanently
+  for open data:** the feed only populates inspections in 2015, and DC publishes no separate
+  inspection-outcome dataset (verified 2026-06-14, see B12). Bias correction therefore rests on the
+  exposure offset + socioeconomic propensity alone; treat the propensity coefficients as descriptive,
+  not causal, and validate them with a **prior-sensitivity analysis** rather than a second stream.
 - Repair and reuse `check_convergence` / `posterior_predictive_check` (B11).
 
 **Wave 3 — Real spatial CAR + zero-inflated Poisson.** *(§5, Walsh 2014)*
@@ -263,7 +277,8 @@ Implemented and verified on cached data:
 **Known limitations to revisit:**
 - `load_census_acs()` is written but **unexercised** (no Census key available in this environment);
   the panel currently carries `poverty_rate`/`pct_bachelors_plus` as NaN until a key is supplied.
-- Inspection second-observation stream **dropped** (2015-only coverage; see B12).
+- Inspection second-observation stream **dropped** (2015-only coverage, and no open-data
+  inspection-outcome dataset exists — verified 2026-06-14; see B12).
 - Distances use EPSG:3857 metres for pipeline consistency; a local CRS (EPSG:26985) would be marginally
   more accurate.
 
