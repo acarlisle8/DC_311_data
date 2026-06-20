@@ -25,6 +25,13 @@ network, and if the API is ever unavailable but a cache exists, the loader
 falls back to it. Pass ``refresh=True`` to force a re-download. This is the
 built-in "if worse comes to worst, just download the files" path.
 
+When the maps2 service host itself is down (observed 2026-06-14: full SSL
+handshake failure on every ``maps2.dcgis.dc.gov`` endpoint), loaders that know
+their ArcGIS Hub item id fall back to the **Hub CDN** export
+(``hub.arcgis.com/api/download/v1/items/<id>/<fmt>``) — a cached copy on a
+separate host — *before* resorting to a stale local cache. See
+``HUB_ITEM_IDS`` and ``fetch_hub_table`` / ``fetch_hub_geodataframe``.
+
 Quick connectivity check::
 
     python src/ingest/dc_open_data.py
@@ -99,6 +106,25 @@ NEW_CONSTRUCTION_WHERE = (
 _TIMEOUT = 180
 _RETRIES = 4
 _SESSION = requests.Session()
+
+# ArcGIS Hub CDN download endpoint. Serves a *cached* CSV/GeoJSON export of a
+# dataset straight from the Hub CDN, independent of the underlying ArcGIS
+# service host. This matters because every loader above targets
+# ``maps2.dcgis.dc.gov``; when that host is down (observed 2026-06-14: full SSL
+# handshake failure), the CDN copy is still reachable. Used as an automatic
+# fallback by the caching wrappers when a dataset's Hub item id is known.
+_HUB_CDN = "https://hub.arcgis.com/api/download/v1/items/{item_id}/{fmt}"
+
+# Friendly key -> ArcGIS Hub/AGOL item id. Seed with verified ids only; extend
+# as item ids are confirmed (find one via the AGOL search API or the dataset's
+# opendata.dc.gov "about" page). A loader opts into CDN fallback by passing the
+# matching id as ``hub_item_id=`` to ``_cached_table`` / ``_cached_geo``.
+HUB_ITEM_IDS = {
+    # "Rodent Inspection and Treatment in Last 30 Days" — a 30-day rolling slice
+    # of the same 311 rodent feed (verified 2026-06-14); kept here mainly as a
+    # working example of the CDN fallback path.
+    "rodent_inspection_30day": "f289da88487e465ca76ca71ef87db76e",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -202,18 +228,74 @@ def feature_count(layer_url, where="1=1") -> int:
 
 
 # ---------------------------------------------------------------------------
+# ArcGIS Hub CDN fallback (used when the maps2 service host is unreachable)
+# ---------------------------------------------------------------------------
+def _hub_cdn_download(item_id, fmt, layers=None) -> bytes:
+    """Download a dataset export from the ArcGIS Hub CDN; return raw bytes.
+
+    ``fmt`` is ``"csv"`` or ``"geojson"``. ``layers`` optionally selects a
+    sublayer index for multi-layer services. The CDN occasionally answers 202
+    while it (re)generates the export, so we retry on non-200 / empty bodies.
+    """
+    url = _HUB_CDN.format(item_id=item_id, fmt=fmt)
+    params = {} if layers is None else {"layers": layers}
+    last_err = None
+    for attempt in range(_RETRIES):
+        try:
+            resp = _SESSION.get(url, params=params, timeout=_TIMEOUT)
+            # 200 with a non-empty body is a ready export; anything else (202
+            # "generating", transient 5xx) is retried.
+            if resp.status_code == 200 and resp.content:
+                return resp.content
+            last_err = RuntimeError(f"HTTP {resp.status_code} (len={len(resp.content)})")
+        except requests.RequestException as exc:
+            last_err = exc
+        if attempt < _RETRIES - 1:
+            time.sleep(2 * (attempt + 1))
+    raise RuntimeError(f"Hub CDN download failed for item {item_id} ({fmt}): {last_err}")
+
+
+def fetch_hub_table(item_id, layers=None) -> pd.DataFrame:
+    """Fetch a dataset as a DataFrame from the Hub CDN (CSV export)."""
+    import io
+    raw = _hub_cdn_download(item_id, "csv", layers=layers)
+    return pd.read_csv(io.BytesIO(raw), low_memory=False)
+
+
+def fetch_hub_geodataframe(item_id, layers=None):
+    """Fetch a dataset as a GeoDataFrame from the Hub CDN (GeoJSON export)."""
+    import io
+    import geopandas as gpd
+    raw = _hub_cdn_download(item_id, "geojson", layers=layers)
+    return gpd.read_file(io.BytesIO(raw))
+
+
+# ---------------------------------------------------------------------------
 # Caching wrappers
 # ---------------------------------------------------------------------------
-def _cached_table(filename, fetch_fn, refresh=False) -> pd.DataFrame:
+def _cached_table(filename, fetch_fn, refresh=False, hub_item_id=None, hub_layers=None) -> pd.DataFrame:
     path = RAW_DIR / filename
     if path.exists() and not refresh:
         print(f"  [cache] {path.name}")
         return pd.read_csv(path, low_memory=False)
     try:
         df = fetch_fn()
-    except Exception as exc:  # network/API problem -> fall back to cache if any
-        if path.exists():
-            print(f"  [warn] API fetch failed ({exc}); using cached {path.name}")
+    except Exception as exc:  # primary (maps2) fetch failed
+        # Before giving up, try the Hub CDN copy if we know the item id — it
+        # lives on a different host that survives maps2 outages.
+        if hub_item_id is not None:
+            try:
+                print(f"  [warn] API fetch failed ({exc}); trying Hub CDN for {path.name}")
+                df = fetch_hub_table(hub_item_id, layers=hub_layers)
+            except Exception as cdn_exc:
+                exc = cdn_exc
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                df.to_csv(path, index=False)
+                print(f"  [saved] {path.name}  ({len(df):,} rows, via Hub CDN)")
+                return df
+        if path.exists():  # last resort: stale local cache
+            print(f"  [warn] fetch failed ({exc}); using cached {path.name}")
             return pd.read_csv(path, low_memory=False)
         raise
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -222,7 +304,7 @@ def _cached_table(filename, fetch_fn, refresh=False) -> pd.DataFrame:
     return df
 
 
-def _cached_geo(filename, fetch_fn, refresh=False):
+def _cached_geo(filename, fetch_fn, refresh=False, hub_item_id=None, hub_layers=None):
     import geopandas as gpd
     path = RAW_DIR / filename
     if path.exists() and not refresh:
@@ -231,8 +313,19 @@ def _cached_geo(filename, fetch_fn, refresh=False):
     try:
         gdf = fetch_fn()
     except Exception as exc:
+        if hub_item_id is not None:
+            try:
+                print(f"  [warn] API fetch failed ({exc}); trying Hub CDN for {path.name}")
+                gdf = fetch_hub_geodataframe(hub_item_id, layers=hub_layers)
+            except Exception as cdn_exc:
+                exc = cdn_exc
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                gdf.to_file(path, driver="GeoJSON")
+                print(f"  [saved] {path.name}  ({len(gdf):,} features, via Hub CDN)")
+                return gdf
         if path.exists():
-            print(f"  [warn] API fetch failed ({exc}); using cached {path.name}")
+            print(f"  [warn] fetch failed ({exc}); using cached {path.name}")
             return gpd.read_file(path)
         raise
     path.parent.mkdir(parents=True, exist_ok=True)
