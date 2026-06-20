@@ -15,6 +15,12 @@ outputs/*
 # Model trace files
 *.nc
 
+# MLflow tracking dir (keep run data local)
+mlruns/
+
+# Transient Claude Code session lock
+.claude/scheduled_tasks.lock
+
 # =============================================================================
 # Data file types (anywhere in the tree)
 # =============================================================================
